@@ -1310,6 +1310,19 @@ pub static MYSQL_MIN_QUERY_BATCH_SIZE: LazyLock<usize> =
 pub static MYSQL_MAX_QUERY_BATCH_SIZE: LazyLock<usize> =
     LazyLock::new(|| env_config("MYSQL_MAX_QUERY_BATCH_SIZE", 5000));
 
+/// Maximum number of rows buffered while sorting a single long index-key
+/// prefix. Zero (the default) leaves the buffer unlimited.
+pub static MYSQL_INDEX_PREFIX_BUFFER_MAX_ROWS: LazyLock<Option<usize>> = LazyLock::new(|| {
+    Some(env_config("MYSQL_INDEX_PREFIX_BUFFER_MAX_ROWS", 0)).filter(|&max| max > 0)
+});
+
+/// Retained key and encoded document bytes, plus a fixed per-document entry
+/// overhead, for a single long index-key prefix. Zero leaves the buffer
+/// unlimited.
+pub static MYSQL_INDEX_PREFIX_BUFFER_MAX_BYTES: LazyLock<Option<usize>> = LazyLock::new(|| {
+    Some(env_config("MYSQL_INDEX_PREFIX_BUFFER_MAX_BYTES", 0)).filter(|&max| max > 0)
+});
+
 /// Maximum parallel document fetches per V6 index scan batch. A value of one
 /// uses the index-to-documents JOIN.
 pub static MYSQL_INDEX_SCAN_CONCURRENCY: LazyLock<NonZeroUsize> = LazyLock::new(|| {
@@ -2203,6 +2216,11 @@ pub static INDEX_BACKFILL_CONCURRENCY: LazyLock<usize> =
 /// getting auth metadata right now.
 pub static HTTP_CACHE_SIZE: LazyLock<u64> =
     LazyLock::new(|| env_config("HTTP_CACHE_SIZE", 16 * 1024 * 1024));
+
+/// Max freshness of responses in the global HTTP cache. Also used as the
+/// freshness of responses that don't specify a `max-age`.
+pub static HTTP_CACHE_MAX_TTL: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("HTTP_CACHE_MAX_TTL_SECONDS", 600)));
 
 /// Maximum number of environment variables that can be stored.
 pub static ENV_VAR_LIMIT: LazyLock<usize> = LazyLock::new(|| env_config("ENV_VAR_LIMIT", 512));

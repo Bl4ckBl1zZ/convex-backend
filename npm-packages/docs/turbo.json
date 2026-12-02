@@ -2,6 +2,15 @@
   "extends": ["//"],
   "tasks": {
     "build": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "../../crates/convex/examples/quickstart/**",
+        "!BUCK",
+        "!**/BUCK",
+        "!PACKAGE",
+        "!**/PACKAGE",
+        "!**/*.bzl"
+      ],
       "outputs": [
         "build/**",
         ".docusaurus/**",
@@ -23,6 +32,15 @@
     // `test` reads, so it runs after both.
     "build:release": {
       "dependsOn": ["^build", "build", "test"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "../../crates/convex/examples/quickstart/**",
+        "!BUCK",
+        "!**/BUCK",
+        "!PACKAGE",
+        "!**/PACKAGE",
+        "!**/*.bzl"
+      ],
       "outputs": [
         "build/**",
         ".docusaurus/**",
