@@ -1,4 +1,11 @@
-import { Form, Formik, FormikTouched, getIn, useFormikContext } from "formik";
+import {
+  Form,
+  Formik,
+  FormikTouched,
+  getIn,
+  setIn,
+  useFormikContext,
+} from "formik";
 
 import {
   ClipboardCopyIcon,
@@ -20,7 +27,7 @@ import React, {
   useState,
 } from "react";
 import { z } from "zod";
-import { Spinner } from "@ui/Spinner";
+import { Loading } from "@ui/Loading";
 import { Callout } from "@ui/Callout";
 import { Button } from "@ui/Button";
 import { copyTextToClipboard, toast } from "@common/lib/utils";
@@ -362,7 +369,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
   return (
     <Form className="flex flex-col [--env-var-contents-height:2.125rem]">
       {environmentVariables === undefined ? (
-        <Spinner />
+        <EnvironmentVariablesSkeleton />
       ) : (
         <>
           <div className="divide-y divide-border-transparent">
@@ -409,6 +416,46 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
         </>
       )}
     </Form>
+  );
+}
+
+function EnvironmentVariablesSkeleton() {
+  return (
+    <div className="divide-y divide-border-transparent">
+      <div
+        className={classNames(
+          ENVIRONMENT_VARIABLES_ROW_CLASSES,
+          "hidden md:grid mb-0.5",
+        )}
+      >
+        <span className="text-sm text-content-secondary">Name</span>
+        <span className="text-sm text-content-secondary">Value</span>
+      </div>
+      {["w-40", "w-56", "w-32"].map((nameWidth) => (
+        <div key={nameWidth} className={ENVIRONMENT_VARIABLES_ROW_CLASSES}>
+          <div
+            className={`flex h-(--env-var-contents-height) items-center ${ENVIRONMENT_VARIABLE_NAME_COLUMN}`}
+          >
+            <Loading
+              fullHeight={false}
+              className={`h-4 max-w-full bg-neutral-1 dark:bg-neutral-9 ${nameWidth}`}
+            />
+          </div>
+          <div className="flex h-(--env-var-contents-height) items-center">
+            <Loading
+              fullHeight={false}
+              className="h-4 w-36 max-w-full bg-neutral-1 dark:bg-neutral-9"
+            />
+          </div>
+          <div className="flex h-(--env-var-contents-height) items-center justify-end">
+            <Loading
+              fullHeight={false}
+              className="h-7 w-full rounded-md bg-neutral-1 dark:bg-neutral-9"
+            />
+          </div>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -900,22 +947,37 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
     formState.values.newVars.length > 0 ||
     formState.values.deletedVars.length > 0;
 
-  const handlePaste = (envVars: Array<BaseEnvironmentVariable>) => {
-    const newVars = formState.values.newVars.filter(
-      ({ name, value }) => name !== "" || value !== "",
-    );
-
-    const transformedEnvVars = envVars.map(({ name, value }) =>
+  const handlePaste = (
+    index: number,
+    envVars: Array<BaseEnvironmentVariable>,
+  ) => {
+    const pastedVars = envVars.map(({ name, value }) =>
       initEnvVar({ name, value }),
     );
+    const { newVars } = formState.values;
+    const previousTouched = formState.touched.newVars;
+    const newVarsTouched = newVars.map((_, rowIndex) =>
+      Array.isArray(previousTouched) ? previousTouched[rowIndex] : undefined,
+    );
+    // Pasted variables go at the end so a paste never overwrites what was
+    // typed. The row pasted into is dropped only when it is blank, which is
+    // the usual case after clicking Add.
+    const target = newVars[index];
+    const keepTarget = target.name !== "" || target.value !== "";
+    const keptIndices = newVars
+      .map((_, rowIndex) => rowIndex)
+      .filter((rowIndex) => rowIndex !== index || keepTarget);
 
-    void formState.setFieldValue("newVars", transformedEnvVars, true);
-
-    // https://github.com/jaredpalmer/formik/issues/2059#issuecomment-612733378
-    setTimeout(() =>
-      formState.setTouched({
-        newVars: newVars.map(() => ({ name: true, value: true })),
-      } as any),
+    void formState.setFieldValue("newVars", [
+      ...keptIndices.map((rowIndex) => newVars[rowIndex]),
+      ...pastedVars,
+    ]);
+    void formState.setTouched(
+      setIn(formState.touched, "newVars", [
+        ...keptIndices.map((rowIndex) => newVarsTouched[rowIndex]),
+        ...pastedVars.map(() => ({ name: true, value: true })),
+      ]),
+      false,
     );
   };
 
@@ -943,7 +1005,7 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
                     } as any);
                   });
                 }}
-                onPasteVariables={(input) => handlePaste(input)}
+                onPasteVariables={(input) => handlePaste(index, input)}
                 isLastVariable={index === formState.values.newVars.length - 1}
                 renderEditExtra={renderEditExtra}
               />
