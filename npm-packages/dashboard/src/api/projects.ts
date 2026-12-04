@@ -14,6 +14,7 @@ import {
   useManagementApiQuery,
   useMutateManagementApi,
 } from "./api";
+import { fillPageMiddleware } from "./fillPage";
 
 export function useCurrentProject() {
   return useCurrentProjectWithStatus().project;
@@ -82,7 +83,12 @@ export function usePaginatedProjects(
     limitOverride?: number;
   },
   refreshInterval?: SWRConfiguration["refreshInterval"],
-): (PlatformPaginatedProjectsResponse & { isLoading: boolean }) | undefined {
+):
+  | (PlatformPaginatedProjectsResponse & {
+      isLoading: boolean;
+      isLoadingPage: boolean;
+    })
+  | undefined {
   const { pageSize } = useProjectsPageSize();
 
   const queryParams = useMemo(
@@ -103,6 +109,7 @@ export function usePaginatedProjects(
     queryParams,
     swrOptions: {
       refreshInterval,
+      use: [fillPageMiddleware],
       // The SSR-seeded projects list is served as SWR fallback data with
       // `hasMore: false` (see lib/ssr.ts + the bigBrainAuth middleware). Always
       // revalidate on mount so the correct pagination metadata replaces that
@@ -118,7 +125,13 @@ export function usePaginatedProjects(
   // Report loading while the mount revalidation is in flight, even though the
   // SSR seed already populated `data`, so callers don't trust its stale
   // pagination metadata.
-  return { ...data, isLoading: isLoading || isValidating };
+  // `isLoadingPage` is true while the current cursor and filters have no data
+  // yet, when `data` is still the previous page's.
+  return {
+    ...data,
+    isLoading: isLoading || isValidating,
+    isLoadingPage: isLoading,
+  };
 }
 
 /**
