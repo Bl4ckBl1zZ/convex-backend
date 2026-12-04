@@ -14,7 +14,6 @@ import { TeamResponse } from "generatedApi";
 import { useState, useEffect, useMemo } from "react";
 import { useDebounce } from "react-use";
 import { cn } from "@ui/cn";
-import { LoadingLogo } from "@ui/Loading";
 import { PaginationControls } from "elements/PaginationControls";
 import {
   useCursorPagination,
@@ -24,6 +23,7 @@ import { useRouter } from "next/router";
 import { Link } from "@ui/Link";
 import sortBy from "lodash/sortBy";
 import { DeploymentRow } from "./DeploymentRow";
+import { Loading } from "@ui/Loading";
 
 function PrefixedOption({
   prefix,
@@ -166,6 +166,7 @@ export function useDeploymentsWithFilters(
       q: debouncedQuery.trim() || undefined,
       projectId: projectFilter,
       creator: creatorFilter === "all" ? undefined : Number(creatorFilter),
+      keepPreviousData: true,
     },
     30000,
   );
@@ -173,13 +174,16 @@ export function useDeploymentsWithFilters(
   const deployments = paginatedData?.items ?? [];
   const hasMore = paginatedData?.pagination.hasMore ?? false;
   const nextCursor = paginatedData?.pagination.nextCursor;
-  const isLoading = paginatedData === undefined;
+  // Under `keepPreviousData`, `paginatedData` holds the previous page's
+  // deployments while the current page loads.
+  const isLoading = paginatedData === undefined || paginatedData.isLoading;
 
   useSnapBackOnEmptyPage(
     { canGoPrevious, onPreviousPage },
     {
       isLoading: paginatedData?.isLoading ?? true,
       currentPageItems: paginatedData?.items,
+      hasMore,
     },
   );
 
@@ -447,30 +451,44 @@ export function DeploymentList({
 
   return (
     <>
-      {deployments.length === 0 && isLoading && (
-        <div className="my-24 flex flex-col items-center gap-2">
-          <LoadingLogo />
+      {isLoading && (
+        <div className="w-full">
+          <div className="w-full overflow-hidden rounded-xl bg-background-secondary ring-1 ring-border-transparent">
+            {Array.from({ length: pageSize }, (_, i) => (
+              <Loading
+                key={i}
+                fullHeight={false}
+                className={cn("h-[54px] rounded-none", i > 0 && "border-t")}
+              />
+            ))}
+          </div>
         </div>
       )}
-      {deployments.length === 0 && !isLoading && hasActiveFilters && (
-        <div className="my-24 flex animate-fadeInFromLoading flex-col items-center gap-2 text-content-secondary">
-          <span>No deployments found matching your filters.</span>
-          <Button
-            variant="neutral"
-            size="sm"
-            onClick={() => filters.clearFilters()}
-          >
-            Clear filters
-          </Button>
-        </div>
-      )}
-      {deployments.length === 0 && !isLoading && !hasActiveFilters && (
-        <div className="my-24 flex animate-fadeInFromLoading flex-col items-center gap-2 text-content-secondary">
-          No deployments found.
-        </div>
-      )}
+      {deployments.length === 0 &&
+        !isLoading &&
+        !hasMore &&
+        hasActiveFilters && (
+          <div className="my-24 flex animate-fadeInFromLoading flex-col items-center gap-2 text-content-secondary">
+            <span>No deployments found matching your filters.</span>
+            <Button
+              variant="neutral"
+              size="sm"
+              onClick={() => filters.clearFilters()}
+            >
+              Clear filters
+            </Button>
+          </div>
+        )}
+      {deployments.length === 0 &&
+        !isLoading &&
+        !hasMore &&
+        !hasActiveFilters && (
+          <div className="my-24 flex animate-fadeInFromLoading flex-col items-center gap-2 text-content-secondary">
+            No deployments found.
+          </div>
+        )}
 
-      {deployments.length > 0 && (
+      {!isLoading && deployments.length > 0 && (
         <div className="w-full">
           <div className="w-full overflow-hidden rounded-xl bg-background-secondary ring-1 ring-border-transparent">
             {deployments.slice(0, pageSize).map((d, i) => (
@@ -495,7 +513,7 @@ export function DeploymentList({
         </div>
       )}
 
-      {deployments.length > 0 && (
+      {(deployments.length > 0 || hasMore) && (
         <div className="mb-4 flex w-full items-start justify-between gap-8">
           <p className="shrink text-xs text-pretty text-content-secondary">
             Looking for a local deployment?{" "}
@@ -505,7 +523,7 @@ export function DeploymentList({
             showPageSize
             isCursorBasedPagination
             currentPage={currentPageNumber}
-            hasMore={hasMore}
+            hasMore={hasMore && !isLoading}
             pageSize={pageSize}
             onPageSizeChange={handlePageSizeChange}
             onPreviousPage={onPreviousPage}

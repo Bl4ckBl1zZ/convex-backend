@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- The MCP server's production protections now apply to the deployment a tool
+  call loads, not to the deployment selector the agent sends. Selecting
+  production by name, or reaching it through a production deploy key or
+  `--admin-key`, now follows the existing rules: `data`, `logs` and
+  `runOneoffQuery` need `--cautiously-allow-production-pii` or
+  `--dangerously-enable-production-deployments`, and `run` and the environment
+  variable tools need `--dangerously-enable-production-deployments`.
+- The MCP `status` tool reports `allowedTools` (`"all"`, `"readOnly"` or
+  `"metadataOnly"`) for each deployment. `readOnly` is now always present, and
+  is true for production under `--cautiously-allow-production-pii`, since `run`
+  and the environment variable tools still reject it there.
+
+## 1.51.1
+
+- Fixed `npx convex plugins install` failing for Claude Code with
+  `Plugin "convex" not found`. The command now installs the plugin from the
+  Convex plugin marketplace.
+- The Convex MCP server now uses the dev deployment set in `CONVEX_DEPLOYMENT`
+  when it isn't your default dev deployment in the project. Previously, tools
+  like `run`, `data` and `logs` ran against your default dev deployment.
+- `externalPackages` in `convex.json` now applies to packages imported through
+  pnpm workspace packages, which were bundled instead of marked external.
+- CLI commands now print reconnect notices to stderr instead of stdout, and
+  `npx convex run --watch` prints function logs to stderr. Command output such
+  as query results stays on stdout.
+- Clients now wait 3 seconds before reconnecting when a text search index
+  exceeds its in-memory limit.
+
 ## 1.51.0
 
 - Node actions can now run with 2048 MiB of memory. Set `node.defaultMemoryMb`

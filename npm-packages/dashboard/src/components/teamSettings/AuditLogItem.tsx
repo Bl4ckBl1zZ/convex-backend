@@ -150,6 +150,8 @@ function EntryAction({
       return <span>updated the billing contact</span>;
     case "billing:address:update":
       return <span>updated the billing address</span>;
+    case "billing:taxId:update":
+      return <span>updated the tax ID</span>;
     case "billing:paymentMethod:update":
       return <span>updated the payment method</span>;
     case "member:remove":
@@ -325,6 +327,33 @@ function EntryAction({
           for{" "}
           <ProjectLink
             projectId={metadata.previous.projectId}
+            metadata={metadata}
+            team={team}
+          />
+        </span>
+      );
+    }
+    case "deployment:recover": {
+      const deploymentType = metadata.current?.deploymentType;
+      if (!deploymentType || !metadata.current?.projectId) {
+        captureMessage(`Found malformed metadata for ${action}`, "error");
+        return <UnhandledAction action={action} />;
+      }
+      return (
+        <span>
+          recovered a <span className="font-semibold">{deploymentType}</span>{" "}
+          deployment
+          {metadata.current?.reference && (
+            <>
+              {" "}
+              <span className="font-semibold">
+                {metadata.current.reference}
+              </span>
+            </>
+          )}{" "}
+          for{" "}
+          <ProjectLink
+            projectId={metadata.current.projectId}
             metadata={metadata}
             team={team}
           />

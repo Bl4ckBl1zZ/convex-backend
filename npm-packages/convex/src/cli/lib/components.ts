@@ -21,6 +21,11 @@ import {
   waitForSchema,
 } from "./deploy2.js";
 import { version } from "../version.js";
+import { commandUsesDeployKey } from "./deploymentSelection.js";
+import {
+  type AgentDocsPointerMode,
+  syncAgentDocsPointerBeforePush,
+} from "./aiFiles/agentDocsPointer.js";
 import { ensureHasConvexDependency, functionsDir } from "./utils/utils.js";
 import {
   bundleDefinitions,
@@ -43,12 +48,7 @@ import { typeCheckFunctionsInMode, TypeCheckMode } from "./typecheck.js";
 import { withTmpDir } from "../../bundler/fs.js";
 import { handleDebugBundlePath } from "./debugBundlePath.js";
 import { chalkStderr } from "chalk";
-import {
-  startPushResponseForLogging,
-  redactEnvironmentVariableValues,
-  StartPushRequest,
-  StartPushResponse,
-} from "./deployApi/startPush.js";
+import { StartPushRequest, StartPushResponse } from "./deployApi/startPush.js";
 import { DetailedDeploymentCredentials } from "./api.js";
 import { FinishPushDiff } from "./deployApi/finishPush.js";
 import { Reporter, Span } from "./tracing.js";
@@ -100,6 +100,9 @@ export type PushOptions = {
   // runs never deploy (e.g. codegen).
   warnOnSlowSchemaValidation: boolean;
   message: string | null;
+  // `write` keeps the docs pointer in AGENTS.md and CLAUDE.md when a coding
+  // agent pushes; `hint` (deploy) only prints it and never touches a file.
+  agentDocsPointer: AgentDocsPointerMode;
 };
 
 export async function runCodegen(
@@ -166,6 +169,14 @@ export async function runCodegen(
 
 export async function runPush(ctx: Context, options: PushOptions) {
   const { configPath, projectConfig } = await readProjectConfig(ctx);
+  // Before the push, so an agent whose code fails to push still gets the docs.
+  await syncAgentDocsPointerBeforePush({
+    dryRun: options.dryRun,
+    mode: options.agentDocsPointer,
+    configPath,
+    aiFilesConfig: projectConfig.aiFiles,
+    signedInWithDeployKey: commandUsesDeployKey(ctx),
+  });
   await runComponentsPush(ctx, options, configPath, projectConfig);
 }
 
@@ -554,10 +565,7 @@ async function startComponentsPushAndCodegen(
   );
 
   if (options.verbose) {
-    logMessage(
-      "startPush: " +
-        JSON.stringify(startPushResponseForLogging(startPushResponse), null, 2),
-    );
+    logMessage("startPush: " + JSON.stringify(startPushResponse, null, 2));
   }
 
   if (options.codegen) {
@@ -743,14 +751,7 @@ function printDiff(
   opts: { verbose: boolean; dryRun: boolean; deploymentName: string | null },
 ) {
   if (opts.verbose) {
-    const diffString = JSON.stringify(
-      redactEnvironmentVariableValues(
-        finishPushResponse,
-        startPushResponse.environmentVariables,
-      ),
-      null,
-      2,
-    );
+    const diffString = JSON.stringify(finishPushResponse, null, 2);
     logMessage(diffString);
     return;
   }

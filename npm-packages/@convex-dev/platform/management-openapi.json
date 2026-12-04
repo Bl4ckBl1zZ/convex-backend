@@ -2263,6 +2263,7 @@
                 "defaultEnvironmentVariable:delete",
                 "deployment:create",
                 "deployment:delete",
+                "deployment:recover",
                 "member:invite",
                 "member:cancelInvitation",
                 "member:remove",
@@ -2271,6 +2272,7 @@
                 "billing:paymentMethod:update",
                 "billing:contact:update",
                 "billing:address:update",
+                "billing:taxId:update",
                 "billing:subscription:create",
                 "billing:subscription:resume",
                 "billing:subscription:cancel",
@@ -2861,6 +2863,33 @@
           }
         ]
       }
+    },
+    "/agents/create_guest_team": {
+      "post": {
+        "tags": [
+          "Agents"
+        ],
+        "summary": "Create agent guest team",
+        "description": "Gives an AI agent that registered with WorkOS anonymously a team and a\nproject to build in before any Convex user claims it. The agent may then\ncreate one dev deployment in the project, which expires after a few days,\nand deploy keys for that deployment. Calling this again returns the same\nguest team. When a Convex user claims the agent, the project moves into\ntheir team.",
+        "operationId": "create agent guest team",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentGuestTeamResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Agent Token": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -2873,6 +2902,31 @@
       "AdminKey": {
         "type": "string",
         "deprecated": true
+      },
+      "AgentGuestTeamResponse": {
+        "type": "object",
+        "required": [
+          "teamId",
+          "teamSlug",
+          "projectId",
+          "projectSlug"
+        ],
+        "properties": {
+          "teamId": {
+            "$ref": "#/components/schemas/TeamId",
+            "description": "The guest team, which has no members."
+          },
+          "teamSlug": {
+            "$ref": "#/components/schemas/TeamSlug"
+          },
+          "projectId": {
+            "$ref": "#/components/schemas/ProjectId",
+            "description": "The guest team project. The agent may create one dev deployment in it."
+          },
+          "projectSlug": {
+            "$ref": "#/components/schemas/ProjectSlug"
+          }
+        }
       },
       "AttributionClaims": {
         "type": "object",
@@ -3037,6 +3091,7 @@
               "defaultEnvironmentVariable:delete",
               "deployment:create",
               "deployment:delete",
+              "deployment:recover",
               "member:invite",
               "member:cancelInvitation",
               "member:remove",
@@ -3045,6 +3100,7 @@
               "billing:paymentMethod:update",
               "billing:contact:update",
               "billing:address:update",
+              "billing:taxId:update",
               "billing:subscription:create",
               "billing:subscription:resume",
               "billing:subscription:cancel",
@@ -3658,6 +3714,12 @@
                 "type": "string"
               }
             }
+          },
+          {
+            "type": "string",
+            "enum": [
+              "agent"
+            ]
           }
         ]
       },
@@ -4917,6 +4979,7 @@
           "billing:paymentMethod:update",
           "billing:contact:update",
           "billing:address:update",
+          "billing:taxId:update",
           "billing:subscription:changePlan",
           "billing:spendingLimit:update",
           "billing:view",
@@ -5294,6 +5357,11 @@
       "Value": {}
     },
     "securitySchemes": {
+      "Agent Token": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Access token WorkOS issued to an AI agent registration."
+      },
       "OAuth Project Token": {
         "type": "http",
         "scheme": "bearer",
