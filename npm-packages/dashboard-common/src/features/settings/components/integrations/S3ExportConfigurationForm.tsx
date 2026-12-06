@@ -3,24 +3,16 @@ import isEqual from "lodash/isEqual";
 import { S3ExportTableSelector } from "./S3ExportTableSelector";
 import { Selection } from "@convex-dev/platform/deploymentApi";
 import {
-  componentTablesIncluded,
-  selectionWithComponents,
+  selectionForChoice,
+  TableChoice,
+  tableChoice,
 } from "./s3ExportSelection";
 import { Button } from "@ui/Button";
 import { TextInput } from "@ui/TextInput";
 import { Combobox, Option } from "@ui/Combobox";
 import { Stepper } from "@ui/Stepper";
 import { SegmentedControl } from "@ui/SegmentedControl";
-import {
-  Disclosure,
-  DisclosureButton,
-  DisclosurePanel,
-} from "@headlessui/react";
-import {
-  ChevronDownIcon,
-  ChevronUpIcon,
-  ExternalLinkIcon,
-} from "@radix-ui/react-icons";
+import { ExternalLinkIcon } from "@radix-ui/react-icons";
 import { useFormik } from "formik";
 import { useContext, useMemo, useState } from "react";
 import { ConfirmationDialog } from "@ui/ConfirmationDialog";
@@ -38,6 +30,8 @@ import { CopyButton } from "@common/elements/CopyButton";
 import {
   exportRoot,
   glueDatabaseName,
+  S3ExportTryAgain,
+  canTryAgain,
   useDeploymentName,
 } from "./S3ExportStatus";
 
@@ -297,6 +291,12 @@ export function S3ExportConfigurationForm({
   };
 
   const isNewIntegration = existingConfig === null || !logStreamId;
+  const [pickedChoice, setPickedChoice] = useState(() =>
+    tableChoice(initialSelection),
+  );
+  const [lastCustomSelection, setLastCustomSelection] = useState(
+    pickedChoice === "custom" ? initialSelection : undefined,
+  );
 
   const awaitingRole = existingConfig?.roleArn === "";
   // The worker records why AWS refused the export, e.g. a role it cannot
@@ -359,6 +359,19 @@ export function S3ExportConfigurationForm({
     [externalId, isNewIntegration],
   );
 
+  // Bucket names are global across AWS. A stack keeps its bucket when it's
+  // deleted, so each new export gets a fresh name that an earlier stack's
+  // bucket can't block.
+  const [suggestedBucket] = useState(() => {
+    const utcTimestamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, "")
+      .replace("T", "-")
+      .slice(0, 15);
+    // Bucket names are at most 63 characters: 14 for the prefix, 33 for the
+    // deployment name, and 16 for the timestamp.
+    return `convex-export-${deploymentName.slice(0, 33)}-${utcTimestamp}`;
+  });
   const formState = useFormik<{
     bucket: string;
     region: string;
@@ -367,11 +380,7 @@ export function S3ExportConfigurationForm({
     selection: SyncSelection;
   }>({
     initialValues: {
-      bucket:
-        existingConfig?.bucket ??
-        // Bucket names are global, so the suggestion carries the deployment
-        // name, which is unique.
-        `convex-export-${deploymentName}`,
+      bucket: existingConfig?.bucket ?? suggestedBucket,
       region: existingConfig?.region ?? deploymentRegion,
       prefix: existingConfig?.prefix ?? "",
       // Saved role ARNs differ only in the account, so show just that.
@@ -598,7 +607,7 @@ export function S3ExportConfigurationForm({
                         setCreateBucket(value as boolean);
                         void formState.setFieldValue(
                           "bucket",
-                          value ? `convex-export-${deploymentName}` : "",
+                          value ? suggestedBucket : "",
                         );
                       }}
                     />
@@ -672,7 +681,14 @@ export function S3ExportConfigurationForm({
                   }
                 />
                 <div className="flex flex-col gap-1">
-                  {continueButton(1, "Next: sync settings")}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {continueButton(1, "Next: sync settings")}
+                    {integration.existing &&
+                      canTryAgain(integration.existing) &&
+                      !roleArnChanged && (
+                        <S3ExportTryAgain existing={integration.existing} />
+                      )}
+                  </div>
                   {pending && (
                     <p className="text-xs text-content-secondary">
                       Nothing is saved until you save on the next step.
@@ -683,66 +699,62 @@ export function S3ExportConfigurationForm({
             )}
           </Stepper.Step>
           <Stepper.Step label="Sync settings">
-            <div className="overflow-hidden rounded-sm border">
-              <div className="flex flex-col gap-1 p-3">
-                <label
-                  htmlFor="includeComponentTables"
-                  className="flex items-center gap-2 text-sm"
-                >
-                  <Checkbox
-                    id="includeComponentTables"
-                    aria-label="Include component tables"
-                    checked={componentTablesIncluded(
-                      formState.values.selection,
-                    )}
+            <fieldset className="flex flex-col gap-3">
+              <legend className="mb-2 text-sm font-medium">
+                Tables to export
+              </legend>
+              {tableChoices.map(({ value, label, description }) => (
+                <div key={value} className="flex gap-2 text-sm">
+                  <input
+                    type="radio"
+                    id={`tableChoice-${value}`}
+                    name="tableChoice"
+                    className="mt-1"
+                    aria-describedby={`tableChoice-${value}-description`}
+                    checked={pickedChoice === value}
                     disabled={formState.isSubmitting}
-                    onChange={() =>
+                    onChange={() => {
+                      const { selection } = formState.values;
+                      if (pickedChoice === "custom")
+                        setLastCustomSelection(selection);
+                      setPickedChoice(value);
                       void formState.setFieldValue(
                         "selection",
-                        selectionWithComponents(
-                          formState.values.selection,
-                          componentTablesIncluded(
-                            formState.values.selection,
-                          ) !== true,
-                        ),
-                      )
-                    }
+                        value === "custom"
+                          ? (lastCustomSelection ?? selection)
+                          : selectionForChoice(selection, value),
+                      );
+                    }}
                   />
-                  Include component tables
-                </label>
-                <p className="pl-6 text-xs text-content-secondary">
-                  Include data from components like aggregates and workpools.
-                </p>
+                  <div className="flex flex-col gap-0.5">
+                    <label htmlFor={`tableChoice-${value}`}>{label}</label>
+                    <p
+                      id={`tableChoice-${value}-description`}
+                      className="text-xs text-content-secondary"
+                    >
+                      {description}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </fieldset>
+            {pickedChoice === "custom" && (
+              <div className="rounded-sm border p-3">
+                <S3ExportTableSelector
+                  selection={formState.values.selection}
+                  onChange={(selection) =>
+                    void formState.setFieldValue("selection", selection)
+                  }
+                  disabled={formState.isSubmitting}
+                />
               </div>
-              <Disclosure>
-                <DisclosureButton className="flex w-full items-center justify-between gap-2 border-t px-3 py-2 text-left text-xs font-medium">
-                  {({ open }) => (
-                    <>
-                      <span>Choose specific tables</span>
-                      <span className="flex items-center gap-2 text-content-secondary">
-                        Advanced
-                        {open ? <ChevronUpIcon /> : <ChevronDownIcon />}
-                      </span>
-                    </>
-                  )}
-                </DisclosureButton>
-                <DisclosurePanel className="border-t p-3">
-                  <S3ExportTableSelector
-                    selection={formState.values.selection}
-                    onChange={(selection) =>
-                      void formState.setFieldValue("selection", selection)
-                    }
-                    disabled={formState.isSubmitting}
-                  />
-                </DisclosurePanel>
-              </Disclosure>
-            </div>
+            )}
             {!isNewIntegration &&
               !isEqual(formState.values.selection, initialSelection) && (
                 <p className="text-xs text-content-secondary" role="status">
-                  Saving keeps the progress of tables you already export. Only
-                  the tables you add sync from the start, and tables you remove
-                  stay in S3 but stop updating.
+                  Tables you already export keep their progress. Tables you add
+                  sync from the start. Tables you remove stay in S3 but stop
+                  updating.
                 </p>
               )}
             {pending && (
@@ -927,3 +939,26 @@ const AWS_REGIONS: Option<string>[] = [
   ["me-central-1", "Middle East (UAE)"],
   ["sa-east-1", "South America (São Paulo)"],
 ].map(([value, name]) => ({ value, label: `${name} ${value}` }));
+
+const tableChoices: {
+  value: TableChoice;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "all",
+    label: "All tables",
+    description: "Includes component tables and new tables.",
+  },
+  {
+    value: "app",
+    label: "App tables only",
+    description:
+      "Includes new tables. Skips component tables, like aggregates and workpools.",
+  },
+  {
+    value: "custom",
+    label: "Choose tables",
+    description: "Pick each table yourself.",
+  },
+];

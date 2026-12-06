@@ -544,6 +544,7 @@ export const S3ExportFailed: Story = {
     );
     const dialog = within(await screen.findByTestId("modal"));
     await dialog.findByText("AccessDenied on glue:GetDatabase");
+    await dialog.findByRole("button", { name: "Try again" });
     if (dialog.queryByText("Up to date")) {
       throw new Error("labelled a failed export as up to date");
     }
@@ -599,12 +600,10 @@ export const S3ExportComponentSelection: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await userEvent.click(
-      canvas.getByRole("checkbox", { name: "Include component tables" }),
+      canvas.getByRole("radio", { name: "App tables only" }),
     );
-    await canvas.findByText(/keeps the progress of tables you already export/);
-    await userEvent.click(
-      canvas.getByRole("button", { name: "Choose specific tables Advanced" }),
-    );
+    await canvas.findByText(/Tables you already export keep their progress/);
+    await userEvent.click(canvas.getByRole("radio", { name: "Choose tables" }));
     await canvas.findByText(
       "Exporting 4 of 10 tables · 13.6M documents · 4.02 GB",
     );
@@ -625,9 +624,7 @@ export const S3ExportTableSizes: Story = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(
-      canvas.getByRole("button", { name: "Choose specific tables Advanced" }),
-    );
+    await userEvent.click(canvas.getByRole("radio", { name: "Choose tables" }));
   },
 };
 
@@ -645,8 +642,6 @@ export const S3ExportTableSizesUnavailable: Story = {
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(
-      canvas.getByRole("button", { name: "Choose specific tables Advanced" }),
-    );
+    await userEvent.click(canvas.getByRole("radio", { name: "Choose tables" }));
   },
 };

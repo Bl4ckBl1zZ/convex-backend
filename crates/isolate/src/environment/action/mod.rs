@@ -325,8 +325,17 @@ pub trait ActionInnerProvider<RT: Runtime>: SyscallProvider<RT> + HeapSize + 'st
 
     fn trace_system(&mut self, warning: SystemWarning) -> anyhow::Result<()>;
 
-    fn into_outcome(self, outcome: ActionOutcome) -> Self::Outcome;
-    fn into_http_outcome(self, outcome: HttpActionOutcome) -> Self::HttpOutcome;
+    fn into_outcome(
+        self,
+        outcome: ActionOutcome,
+        // XXX: this is duplicating `outcome.user_execution_time`
+        execution_time: FunctionExecutionTime,
+    ) -> Self::Outcome;
+    fn into_http_outcome(
+        self,
+        outcome: HttpActionOutcome,
+        execution_time: FunctionExecutionTime,
+    ) -> Self::HttpOutcome;
 }
 
 impl<RT: Runtime> ActionEnvironment<RT> {
@@ -353,7 +362,7 @@ impl<RT: Runtime> ActionEnvironment<RT> {
         let syscall_trace = Arc::new(Mutex::new(SyscallTrace::new()));
         let (task_retval_sender, task_responses) = mpsc::unbounded_channel();
         let resources = Arc::new(Mutex::new(BTreeMap::new()));
-        let convex_origin_override = Arc::new(Mutex::new(None));
+        let convex_origin = Arc::new(OnceLock::new());
         let http_action_route = Arc::new(OnceLock::new());
         let task_executor = TaskExecutor {
             rt: rt.clone(),
@@ -372,7 +381,7 @@ impl<RT: Runtime> ActionEnvironment<RT> {
             component_id: component,
             udf_path,
             component_path,
-            convex_origin_override: convex_origin_override.clone(),
+            convex_origin: convex_origin.clone(),
             http_action_route: http_action_route.clone(),
             deployment,
             service_token: Arc::new(ServiceTokenCache::default()),
@@ -399,7 +408,7 @@ impl<RT: Runtime> ActionEnvironment<RT> {
                     module_loader,
                     default_system_env_vars,
                     resources,
-                    convex_origin_override,
+                    convex_origin,
                 ),
                 syscall_trace,
                 http_action_route,
@@ -1267,7 +1276,7 @@ pub fn finish_action<RT: Runtime, S: ActionInnerProvider<RT>>(
         udf_server_version,
         user_execution_time: Some(user_execution_time),
     };
-    Ok(provider.into_outcome(outcome))
+    Ok(provider.into_outcome(outcome, execution_time))
 }
 
 pub fn http_action_failed<RT: Runtime, S: ActionInnerProvider<RT>>(
@@ -1304,7 +1313,7 @@ pub fn finish_http_action<RT: Runtime, S: ActionInnerProvider<RT>>(
         http_module_path.npm_version().clone(),
         user_execution_time,
     );
-    Ok(provider.into_http_outcome(outcome))
+    Ok(provider.into_http_outcome(outcome, execution_time))
 }
 
 fn add_warnings_to_log_lines_action<RT: Runtime, S: ActionInnerProvider<RT>>(
@@ -1569,11 +1578,19 @@ impl<RT: Runtime> ActionInnerProvider<RT> for ActionSyscallProvider<RT> {
         Ok(())
     }
 
-    fn into_outcome(self, outcome: ActionOutcome) -> Self::Outcome {
+    fn into_outcome(
+        self,
+        outcome: ActionOutcome,
+        _execution_time: FunctionExecutionTime,
+    ) -> Self::Outcome {
         outcome
     }
 
-    fn into_http_outcome(self, outcome: HttpActionOutcome) -> Self::HttpOutcome {
+    fn into_http_outcome(
+        self,
+        outcome: HttpActionOutcome,
+        _execution_time: FunctionExecutionTime,
+    ) -> Self::HttpOutcome {
         outcome
     }
 }
