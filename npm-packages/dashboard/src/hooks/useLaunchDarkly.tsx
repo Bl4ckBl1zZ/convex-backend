@@ -24,8 +24,11 @@ export const flagDefaults: {
   showLegacyKeyUsage: boolean;
   teamIntegrationsPage: boolean;
   projectRecovery: boolean;
+  deploymentRecovery: boolean;
   selfServiceTaxId: boolean;
   agentsPage: boolean;
+  codemirrorEditors: boolean;
+  fastClearTable: boolean;
 } = {
   allowDefaultEnvRollout: false,
   commandPaletteDeleteProjects: false,
@@ -49,8 +52,11 @@ export const flagDefaults: {
   showLegacyKeyUsage: false,
   teamIntegrationsPage: false,
   projectRecovery: false,
+  deploymentRecovery: false,
   selfServiceTaxId: false,
   agentsPage: false,
+  codemirrorEditors: false,
+  fastClearTable: false,
 };
 
 export const flagDefaultsKebabCase = Object.entries(flagDefaults).reduce(
