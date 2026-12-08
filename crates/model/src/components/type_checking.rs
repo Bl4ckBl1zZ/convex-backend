@@ -12,6 +12,7 @@ use common::{
             HttpMountPath,
         },
         EnvBinding,
+        ResolvedEnvBinding,
     },
     components::{
         CanonicalizedComponentFunctionPath,
@@ -45,7 +46,7 @@ pub struct CheckedComponent {
     /// prefix.
     pub http_prefix: Option<String>,
 
-    pub env: BTreeMap<Identifier, EnvBinding>,
+    pub env: BTreeMap<Identifier, ResolvedEnvBinding>,
     pub child_components: BTreeMap<ComponentName, CheckedComponent>,
     pub http_routes: CheckedHttpRoutes,
     pub exports: BTreeMap<PathComponent, ResourceTree>,
@@ -108,7 +109,7 @@ impl<'a> TypecheckContext<'a> {
         &self,
         definition_path: ComponentDefinitionPath,
         component_path: ComponentPath,
-        env: BTreeMap<Identifier, EnvBinding>,
+        env: BTreeMap<Identifier, ResolvedEnvBinding>,
         http_prefix: Option<String>,
     ) -> anyhow::Result<CheckedComponent> {
         let evaluated = self
@@ -153,8 +154,6 @@ impl<'a> TypecheckContext<'a> {
         // instantiation depending on another (e.g. passing a function reference
         // from one component as an argument to another).
         for instantiation in &evaluated.definition.child_components {
-            let resolved_env: BTreeMap<Identifier, EnvBinding> = instantiation.env.clone();
-
             let child_component_path = component_path.push(instantiation.name.clone());
 
             // Validate the child's env bindings against declarations.
@@ -170,7 +169,7 @@ impl<'a> TypecheckContext<'a> {
             validate_component_env(
                 &child_component_path,
                 &child_evaluated.definition.env_vars,
-                &resolved_env,
+                &instantiation.env,
                 Some(&evaluated.definition.env_vars),
             )?;
             if !instantiation.args.is_empty() && child_evaluated.definition.init.is_none() {
@@ -183,27 +182,30 @@ impl<'a> TypecheckContext<'a> {
                 ));
             }
 
-            // Chain-resolve EnvVar bindings through the component hierarchy.
-            let resolved_env: BTreeMap<Identifier, EnvBinding> = resolved_env
-                .into_iter()
-                .filter_map(|(child_key, binding)| match &binding {
-                    EnvBinding::Value(_) => Some((child_key, binding)),
-                    EnvBinding::EnvVar(parent_name) => {
-                        if component_path.is_root() {
-                            return Some((child_key, binding));
-                        }
+            // Chain-resolve ParentEnvVar bindings through the component hierarchy.
+            let mut resolved_env = BTreeMap::new();
+            for (child_key, binding) in &instantiation.env {
+                let resolved = match binding {
+                    EnvBinding::Value(value) => ResolvedEnvBinding::Value(value.clone()),
+                    EnvBinding::ParentEnvVar(name) if component_path.is_root() => {
+                        ResolvedEnvBinding::DeploymentEnvVar(name.clone())
+                    },
+                    EnvBinding::ParentEnvVar(parent_name) => {
                         let parent_id: Identifier = parent_name
                             .as_ref()
                             .parse()
                             .expect("validate_component_env verified parseability");
-                        builder
-                            .env
-                            .get(&parent_id)
-                            .cloned()
-                            .map(|resolved| (child_key, resolved))
+                        let Some(resolved) = builder.env.get(&parent_id) else {
+                            continue;
+                        };
+                        resolved.clone()
                     },
-                })
-                .collect();
+                    EnvBinding::Reference(reference) => {
+                        anyhow::bail!("Unsupported env function reference {reference:?}")
+                    },
+                };
+                resolved_env.insert(child_key.clone(), resolved);
+            }
 
             // The child's http_prefix is its absolute mount path (if mounted via HTTP).
             let child_http_prefix =
@@ -273,7 +275,17 @@ pub fn validate_component_env(
                     )
                 })?;
             },
-            EnvBinding::EnvVar(parent_name) => {
+            // TODO(API-226): Resolve function references at push.
+            EnvBinding::Reference(_) => {
+                anyhow::bail!(ErrorMetadata::bad_request(
+                    "TypecheckError",
+                    format!(
+                        "Component {component_path} env var \"{env_name}\" can't be bound to a \
+                         function reference"
+                    ),
+                ))
+            },
+            EnvBinding::ParentEnvVar(parent_name) => {
                 let Some(parent_env_validators) = parent_env_validators else {
                     continue;
                 };
@@ -328,7 +340,7 @@ struct CheckedComponentBuilder<'a> {
     evaluated: &'a EvaluatedComponentDefinition,
 
     // Phase 1: Env bindings are checked immediately at construction time.
-    env: BTreeMap<Identifier, EnvBinding>,
+    env: BTreeMap<Identifier, ResolvedEnvBinding>,
 
     // Phase 2: The layer above adds in child components one at a time, and instantiating a child
     // component may depend on previous child components.
@@ -346,7 +358,7 @@ impl<'a> CheckedComponentBuilder<'a> {
         definition_path: &'a ComponentDefinitionPath,
         component_path: &'a ComponentPath,
         evaluated: &'a EvaluatedComponentDefinition,
-        env: BTreeMap<Identifier, EnvBinding>,
+        env: BTreeMap<Identifier, ResolvedEnvBinding>,
         validate_env_vars: bool,
     ) -> anyhow::Result<Self> {
         // Check env bindings against declared env vars.
@@ -624,7 +636,7 @@ mod json {
     use std::collections::BTreeMap;
 
     use common::{
-        bootstrap_model::components::SerializedEnvBinding,
+        bootstrap_model::components::SerializedResolvedEnvBinding,
         components::SerializedResource,
         types::SerializedHttpActionRoute,
     };
@@ -651,7 +663,7 @@ mod json {
         #[serde(default)]
         args: BTreeMap<String, SerializedResource>,
         #[serde(default)]
-        env: BTreeMap<String, SerializedEnvBinding>,
+        env: BTreeMap<String, SerializedResolvedEnvBinding>,
         child_components: BTreeMap<String, SerializedCheckedComponent>,
         http_routes: SerializedCheckedHttpRoutes,
         exports: BTreeMap<String, SerializedResourceTree>,

@@ -27,7 +27,9 @@ pub mod ec;
 pub mod ed25519;
 pub mod hkdf;
 pub mod hmac;
+pub mod hybrid_kem;
 pub mod ml_dsa;
+pub mod ml_kem;
 pub mod pbkdf2;
 pub mod rsa;
 pub mod x25519;
@@ -103,6 +105,10 @@ pub enum KeyUsage {
     DeriveBits,
     WrapKey,
     UnwrapKey,
+    EncapsulateKey,
+    EncapsulateBits,
+    DecapsulateKey,
+    DecapsulateBits,
 }
 
 impl FromStr for KeyUsage {
@@ -142,7 +148,8 @@ pub enum KeyFormat {
     #[serde(rename = "jwk")]
     Jwk,
     // added in https://wicg.github.io/webcrypto-modern-algos/#subtlecrypto-interface-keyformat.
-    // We do not fully implement the modern-algos spec yet, only for ML-DSA.
+    // We do not fully implement the modern-algos spec yet; `raw-*` formats are
+    // used only for algorithms added in the spec.
     #[serde(rename = "raw-public")]
     RawPublic,
     #[serde(rename = "raw-seed")]
@@ -161,6 +168,8 @@ pub enum ImportKeyAlgorithm {
     Ed25519,
     X25519,
     MlDsa(ml_dsa::MlDsaAlgorithm),
+    MlKem(ml_kem::MlKemAlgorithm),
+    HybridKem(hybrid_kem::HybridKemAlgorithm),
 }
 
 pub enum KeyData {
@@ -222,6 +231,12 @@ pub fn import_key(
         ImportKeyAlgorithm::X25519 => x25519::import_key(input, extractable, key_usages)?,
         ImportKeyAlgorithm::MlDsa(algorithm) => {
             ml_dsa::import_key(input, algorithm, extractable, key_usages)?
+        },
+        ImportKeyAlgorithm::MlKem(algorithm) => {
+            ml_kem::import_key(input, algorithm, extractable, key_usages)?
+        },
+        ImportKeyAlgorithm::HybridKem(algorithm) => {
+            hybrid_kem::import_key(input, algorithm, extractable, key_usages)?
         },
     };
     key.check_useless()?;
@@ -358,6 +373,8 @@ pub enum KeyGenParams {
     Ed25519,
     X25519,
     MlDsa(ml_dsa::MlDsaAlgorithm),
+    MlKem(ml_kem::MlKemAlgorithm),
+    HybridKem(hybrid_kem::HybridKemAlgorithm),
 }
 
 pub fn generate_key(
@@ -390,6 +407,12 @@ pub fn generate_key(
         KeyGenParams::MlDsa(algorithm) => {
             ml_dsa::generate_keypair(algorithm, rng, extractable, key_usages)?.into()
         },
+        KeyGenParams::MlKem(algorithm) => {
+            ml_kem::generate_keypair(algorithm, rng, extractable, key_usages)?.into()
+        },
+        KeyGenParams::HybridKem(algorithm) => {
+            hybrid_kem::generate_keypair(algorithm, rng, extractable, key_usages)?.into()
+        },
     };
     match &result {
         CryptoKeyOrPair::Symmetric(key) => key.check_useless()?,
@@ -415,7 +438,11 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<KeyData> {
         | CryptoKeyKind::X25519Private { .. }
         | CryptoKeyKind::X25519Public { .. }
         | CryptoKeyKind::MlDsaPrivate { .. }
-        | CryptoKeyKind::MlDsaPublic { .. } => None,
+        | CryptoKeyKind::MlDsaPublic { .. }
+        | CryptoKeyKind::MlKemPrivate { .. }
+        | CryptoKeyKind::MlKemPublic { .. }
+        | CryptoKeyKind::HybridKemPrivate { .. }
+        | CryptoKeyKind::HybridKemPublic { .. } => None,
     };
     if let Some(algorithm) = unexportable {
         return Err(Error::dom(
@@ -446,6 +473,10 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<KeyData> {
         CryptoKeyKind::X25519Public { algorithm: _, key } => key.export_key(format)?,
         CryptoKeyKind::MlDsaPrivate { algorithm, key } => key.export_key(algorithm, format)?,
         CryptoKeyKind::MlDsaPublic { algorithm, key } => key.export_key(algorithm, format)?,
+        CryptoKeyKind::MlKemPrivate { algorithm, key } => key.export_key(algorithm, format)?,
+        CryptoKeyKind::MlKemPublic { algorithm, key } => key.export_key(algorithm, format)?,
+        CryptoKeyKind::HybridKemPrivate { algorithm: _, key } => key.export_key(format)?,
+        CryptoKeyKind::HybridKemPublic { algorithm: _, key } => key.export_key(format)?,
     };
     if let KeyData::Jwk(jwk) = &mut exported {
         jwk.key_ops = Some(key.usages.iter().map(|x| x.to_string()).collect());
@@ -611,6 +642,169 @@ pub fn verify(
             DOMExceptionName::InvalidAccessError,
         )),
     }
+}
+
+pub enum EncapsulateAlgorithm {
+    MlKem(ml_kem::MlKemAlgorithm),
+    HybridKem(hybrid_kem::HybridKemAlgorithm),
+}
+
+pub struct EncapsulatedBits {
+    pub shared_key: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+}
+
+pub struct EncapsulatedKey {
+    pub shared_key: CryptoKey,
+    pub ciphertext: Vec<u8>,
+}
+
+fn encapsulate(
+    algorithm: EncapsulateAlgorithm,
+    key: &CryptoKey,
+    usage: KeyUsage,
+    rng: impl FnOnce() -> Result<CryptoRng>,
+) -> Result<EncapsulatedBits> {
+    match (algorithm, &key.kind) {
+        (
+            EncapsulateAlgorithm::MlKem(algorithm),
+            CryptoKeyKind::MlKemPublic {
+                algorithm: key_algorithm,
+                key: public_key,
+            },
+        ) if algorithm == key_algorithm.name => {
+            key.check_usage(usage)?;
+            public_key.encapsulate(&rng()?)
+        },
+        (
+            EncapsulateAlgorithm::HybridKem(algorithm),
+            CryptoKeyKind::HybridKemPublic {
+                algorithm: key_algorithm,
+                key: public_key,
+            },
+        ) if algorithm == key_algorithm.name => {
+            key.check_usage(usage)?;
+            public_key.encapsulate(&rng()?)
+        },
+        _ => Err(Error::dom(
+            "invalid algorithm for key",
+            DOMExceptionName::InvalidAccessError,
+        )),
+    }
+}
+
+fn decapsulate(
+    algorithm: EncapsulateAlgorithm,
+    key: &CryptoKey,
+    usage: KeyUsage,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    match (algorithm, &key.kind) {
+        (
+            EncapsulateAlgorithm::MlKem(algorithm),
+            CryptoKeyKind::MlKemPrivate {
+                algorithm: key_algorithm,
+                key: private_key,
+            },
+        ) if algorithm == key_algorithm.name => {
+            key.check_usage(usage)?;
+            private_key.decapsulate(ciphertext)
+        },
+        (
+            EncapsulateAlgorithm::HybridKem(algorithm),
+            CryptoKeyKind::HybridKemPrivate {
+                algorithm: key_algorithm,
+                key: private_key,
+            },
+        ) if algorithm == key_algorithm.name => {
+            key.check_usage(usage)?;
+            private_key.decapsulate(ciphertext)
+        },
+        _ => Err(Error::dom(
+            "invalid algorithm for key",
+            DOMExceptionName::InvalidAccessError,
+        )),
+    }
+}
+
+/// Imports a KEM's shared secret as a key for `algorithm`, which the
+/// encapsulateKey and decapsulateKey methods do in the `raw-secret` format.
+/// Only algorithms with secret keys have that format.
+fn import_shared_key(
+    shared_key: Vec<u8>,
+    algorithm: ImportKeyAlgorithm,
+    extractable: bool,
+    key_usages: IndexSet<KeyUsage>,
+) -> Result<CryptoKey> {
+    match algorithm {
+        ImportKeyAlgorithm::Hmac(_)
+        | ImportKeyAlgorithm::Aes(_)
+        | ImportKeyAlgorithm::AesKw
+        | ImportKeyAlgorithm::Pbkdf2
+        | ImportKeyAlgorithm::Hkdf => import_key(
+            KeyFormat::Raw,
+            KeyData::Raw(shared_key),
+            algorithm,
+            extractable,
+            key_usages,
+        ),
+        ImportKeyAlgorithm::Rsa(_)
+        | ImportKeyAlgorithm::Ec(_)
+        | ImportKeyAlgorithm::Ed25519
+        | ImportKeyAlgorithm::X25519
+        | ImportKeyAlgorithm::MlDsa(_)
+        | ImportKeyAlgorithm::MlKem(_)
+        | ImportKeyAlgorithm::HybridKem(_) => Err(Error::dom(
+            "shared key algorithm does not have secret keys",
+            DOMExceptionName::NotSupportedError,
+        )),
+    }
+}
+
+pub fn encapsulate_bits(
+    algorithm: EncapsulateAlgorithm,
+    key: &CryptoKey,
+    rng: impl FnOnce() -> Result<CryptoRng>,
+) -> Result<EncapsulatedBits> {
+    encapsulate(algorithm, key, KeyUsage::EncapsulateBits, rng)
+}
+
+pub fn encapsulate_key(
+    algorithm: EncapsulateAlgorithm,
+    key: &CryptoKey,
+    shared_key_algorithm: ImportKeyAlgorithm,
+    extractable: bool,
+    key_usages: IndexSet<KeyUsage>,
+    rng: impl FnOnce() -> Result<CryptoRng>,
+) -> Result<EncapsulatedKey> {
+    let EncapsulatedBits {
+        shared_key,
+        ciphertext,
+    } = encapsulate(algorithm, key, KeyUsage::EncapsulateKey, rng)?;
+    Ok(EncapsulatedKey {
+        shared_key: import_shared_key(shared_key, shared_key_algorithm, extractable, key_usages)?,
+        ciphertext,
+    })
+}
+
+pub fn decapsulate_bits(
+    algorithm: EncapsulateAlgorithm,
+    key: &CryptoKey,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    decapsulate(algorithm, key, KeyUsage::DecapsulateBits, ciphertext)
+}
+
+pub fn decapsulate_key(
+    algorithm: EncapsulateAlgorithm,
+    key: &CryptoKey,
+    ciphertext: &[u8],
+    shared_key_algorithm: ImportKeyAlgorithm,
+    extractable: bool,
+    key_usages: IndexSet<KeyUsage>,
+) -> Result<CryptoKey> {
+    let shared_key = decapsulate(algorithm, key, KeyUsage::DecapsulateKey, ciphertext)?;
+    import_shared_key(shared_key, shared_key_algorithm, extractable, key_usages)
 }
 
 #[derive(Deserialize)]

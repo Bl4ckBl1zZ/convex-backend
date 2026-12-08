@@ -14,7 +14,6 @@ use std::{
 
 use anyhow::Context;
 use common::{
-    bootstrap_model::components::EnvBinding,
     components::{
         ComponentId,
         Reference,
@@ -63,7 +62,9 @@ use sync_types::{
     ModulePath,
 };
 use udf::environment::{
+    load_component_env_bindings,
     parse_system_env_var_overrides,
+    LoadedEnvBinding,
     CONVEX_ORIGIN,
     CONVEX_SITE,
 };
@@ -112,7 +113,7 @@ pub struct ActionPhase<RT: Runtime> {
 /// with a snapshot of the root-app env vars (only fetched when any binding is
 /// `EnvVar`, since actions don't need reactive read deps).
 struct ComponentEnvCtx {
-    env: BTreeMap<Identifier, EnvBinding>,
+    env: BTreeMap<Identifier, LoadedEnvBinding>,
     parent_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
 }
 
@@ -276,15 +277,15 @@ impl<RT: Runtime> ActionPhase<RT> {
                 let component_env = if self.component.is_root() {
                     None
                 } else {
-                    let env = BootstrapComponentsModel::new(&mut tx)
-                        .load_component_env(component_id)
-                        .await?;
-                    let parent_env_vars =
-                        if env.values().any(|b| matches!(b, EnvBinding::EnvVar(_))) {
-                            EnvironmentVariablesModel::new(&mut tx).get_all().await?
-                        } else {
-                            BTreeMap::new()
-                        };
+                    let env = load_component_env_bindings(&mut tx, component_id).await?;
+                    let parent_env_vars = if env
+                        .values()
+                        .any(|b| matches!(b, LoadedEnvBinding::DeploymentEnvVar(_)))
+                    {
+                        EnvironmentVariablesModel::new(&mut tx).get_all().await?
+                    } else {
+                        BTreeMap::new()
+                    };
                     Some(ComponentEnvCtx {
                         env,
                         parent_env_vars,
@@ -389,11 +390,11 @@ impl<RT: Runtime> ActionPhase<RT> {
             && let Some(binding) = component_env.env.get(&identifier)
         {
             match binding {
-                EnvBinding::Value(s) => {
+                LoadedEnvBinding::Value(s) => {
                     return Ok(Some(s.parse()?));
                 },
-                EnvBinding::EnvVar(parent_name) => {
-                    return Ok(component_env.parent_env_vars.get(parent_name).cloned());
+                LoadedEnvBinding::DeploymentEnvVar(env_var) => {
+                    return Ok(component_env.parent_env_vars.get(env_var).cloned());
                 },
             }
         }
