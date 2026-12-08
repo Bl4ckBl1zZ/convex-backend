@@ -79,11 +79,22 @@ use crate::{
 
 pub const FINISHED_BOOTSTRAP_UPDATES: &str = "finished_bootstrap_updates";
 
+/// Where one bootstrap attempt reads from: the latest snapshot's indexes and a
+/// persistence pinned to that snapshot's timestamp.
+pub(crate) struct BootstrapStart {
+    pub(crate) index_registry: IndexRegistry,
+    pub(crate) persistence: RepeatablePersistence,
+    pub(crate) table_mapping: NamespacedTableMapping,
+}
+
 pub struct SearchIndexBootstrapWorker<RT: Runtime> {
     runtime: RT,
-    index_registry: IndexRegistry,
-    persistence: RepeatablePersistence,
-    table_mapping: NamespacedTableMapping,
+    /// Called at the start of every attempt. Each attempt must read at a fresh
+    /// timestamp: reading the snapshot is only valid within the short index
+    /// retention window, so a timestamp pinned once at startup makes every
+    /// retry after that window fail with an out-of-retention error forever,
+    /// and text and vector search never become available.
+    latest_start: Box<dyn Fn() -> BootstrapStart + Send + Sync>,
     committer_client: CommitterClient,
     backoff: Backoff,
 }
@@ -448,16 +459,12 @@ pub fn stream_revision_pairs_for_indexes<'a>(
 impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
     pub(crate) fn new(
         runtime: RT,
-        index_registry: IndexRegistry,
-        persistence: RepeatablePersistence,
-        table_mapping: NamespacedTableMapping,
+        latest_start: Box<dyn Fn() -> BootstrapStart + Send + Sync>,
         committer_client: CommitterClient,
     ) -> Self {
         Self {
             runtime,
-            index_registry,
-            table_mapping,
-            persistence,
+            latest_start,
             committer_client,
             backoff: Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF),
         }
@@ -495,26 +502,27 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
     }
 
     async fn run(&mut self) -> anyhow::Result<()> {
-        let bootstrapped_indexes = self.bootstrap().await?;
+        let start = (self.latest_start)();
+        let bootstrapped_indexes = Self::bootstrap(&start).await?;
         let pause_client = self.runtime.pause_client();
         pause_client.wait(FINISHED_BOOTSTRAP_UPDATES).await;
         self.committer_client
             .finish_search_and_vector_bootstrap(
                 bootstrapped_indexes,
-                self.persistence.upper_bound(),
+                start.persistence.upper_bound(),
             )
             .await
     }
 
-    async fn bootstrap(&self) -> anyhow::Result<BootstrappedSearchIndexes> {
+    async fn bootstrap(start: &BootstrapStart) -> anyhow::Result<BootstrappedSearchIndexes> {
         // Load all of the fast forward timestamps first to ensure that we stay within
         // the comparatively short valid time for the persistence snapshot
-        let snapshot = self
+        let snapshot = start
             .persistence
-            .read_snapshot(self.persistence.upper_bound())?;
-        let registry = self.index_registry.clone();
-        let table_mapping = self.table_mapping.clone();
-        let get_index_futs = self
+            .read_snapshot(start.persistence.upper_bound())?;
+        let registry = start.index_registry.clone();
+        let table_mapping = start.table_mapping.clone();
+        let get_index_futs = start
             .index_registry
             .all_text_and_vector_indexes()
             .into_iter()
@@ -536,9 +544,9 @@ impl<RT: Runtime> SearchIndexBootstrapWorker<RT> {
         let indexes_with_fast_forward_ts =
             try_join_buffer_unordered("get_index_futs", get_index_futs).await?;
         let indexes_to_bootstrap = IndexesToBootstrap::create(
-            self.persistence.upper_bound(),
+            start.persistence.upper_bound(),
             indexes_with_fast_forward_ts,
         )?;
-        indexes_to_bootstrap.bootstrap(&self.persistence).await
+        indexes_to_bootstrap.bootstrap(&start.persistence).await
     }
 }

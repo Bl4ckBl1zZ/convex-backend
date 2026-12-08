@@ -222,7 +222,10 @@ use crate::{
     },
     schema_registry::SchemaRegistry,
     search_flusher_wake::SearchFlusherWakeSubscriber,
-    search_index_bootstrap::SearchIndexBootstrapWorker,
+    search_index_bootstrap::{
+        BootstrapStart,
+        SearchIndexBootstrapWorker,
+    },
     snapshot_manager::{
         Snapshot,
         SnapshotManager,
@@ -1247,15 +1250,24 @@ impl<RT: Runtime> Database<RT> {
     }
 
     fn new_search_and_vector_bootstrap_worker(&self) -> SearchIndexBootstrapWorker<RT> {
-        let (ts, snapshot) = self.snapshot_manager.lock().latest();
-        let vector_persistence =
-            RepeatablePersistence::new(self.reader.clone(), ts, self.retention_validator());
-        let table_mapping = snapshot.table_mapping().namespace(TableNamespace::Global);
+        let snapshot_manager = self.snapshot_manager.clone();
+        let reader = self.reader.clone();
+        let retention_validator = self.retention_validator();
+        let latest_start = move || {
+            let (ts, snapshot) = snapshot_manager.lock().latest();
+            BootstrapStart {
+                persistence: RepeatablePersistence::new(
+                    reader.clone(),
+                    ts,
+                    retention_validator.clone(),
+                ),
+                table_mapping: snapshot.table_mapping().namespace(TableNamespace::Global),
+                index_registry: snapshot.index_registry,
+            }
+        };
         SearchIndexBootstrapWorker::new(
             self.runtime.clone(),
-            snapshot.index_registry,
-            vector_persistence,
-            table_mapping,
+            Box::new(latest_start),
             self.committer.clone(),
         )
     }
