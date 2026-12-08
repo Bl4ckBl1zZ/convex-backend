@@ -156,6 +156,8 @@ use crate::{
         fivetran_truncate_table,
         get_schema,
         import_airbyte_records,
+        mirror_documents,
+        mirror_table_numbers,
         primary_key_indexes_ready,
         replace_tables,
     },
@@ -583,6 +585,13 @@ where
             "/apply_fivetran_operations",
             post(apply_fivetran_operations),
         )
+        .route(
+            "/mirror_documents",
+            post(mirror_documents).layer(DefaultBodyLimit::max(
+                *AIRBYTE_STREAMING_IMPORT_REQUEST_SIZE_LIMIT,
+            )),
+        )
+        .route("/mirror_table_numbers", get(mirror_table_numbers))
         .route("/get_schema", get(get_schema))
         .route("/replace_tables", post(replace_tables))
         .route("/clear_tables", put(clear_tables))

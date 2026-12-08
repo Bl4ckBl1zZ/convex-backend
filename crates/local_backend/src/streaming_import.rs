@@ -116,6 +116,31 @@ pub async fn apply_fivetran_operations(
     Ok(StatusCode::OK)
 }
 
+/// Writes copies of another store's documents with their ids kept
+/// (`model::mirror_import`). Admin only.
+pub async fn mirror_documents(
+    MtState(st): MtState<LocalAppState>,
+    ExtractIdentity(identity): ExtractIdentity,
+    Json(writes): Json<Vec<model::mirror_import::MirrorWrite>>,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    identity.require_operation(keybroker::DeploymentOp::ImportBackups)?;
+    let usage = FunctionUsageTracker::new();
+    st.application
+        .apply_mirror_writes(&identity, writes, usage.clone())
+        .await?;
+    drop(usage);
+    Ok(StatusCode::OK)
+}
+
+/// The root component's tables and their numbers. Admin only.
+pub async fn mirror_table_numbers(
+    MtState(st): MtState<LocalAppState>,
+    ExtractIdentity(identity): ExtractIdentity,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    identity.require_operation(keybroker::DeploymentOp::ImportBackups)?;
+    Ok(Json(st.application.mirror_table_numbers(&identity).await?))
+}
+
 pub async fn get_schema(
     MtState(st): MtState<LocalAppState>,
     ExtractIdentity(identity): ExtractIdentity,
