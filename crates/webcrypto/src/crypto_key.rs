@@ -6,7 +6,9 @@ use crate::{
     ed25519,
     hkdf,
     hmac,
+    hybrid_kem,
     ml_dsa,
+    ml_kem,
     pbkdf2,
     rsa,
     x25519,
@@ -73,6 +75,22 @@ pub enum CryptoKeyKind {
     MlDsaPublic {
         algorithm: ml_dsa::MlDsaKeyAlgorithm,
         key: ml_dsa::MlDsaPublicKey,
+    },
+    MlKemPrivate {
+        algorithm: ml_kem::MlKemKeyAlgorithm,
+        key: ml_kem::MlKemPrivateKey,
+    },
+    MlKemPublic {
+        algorithm: ml_kem::MlKemKeyAlgorithm,
+        key: ml_kem::MlKemPublicKey,
+    },
+    HybridKemPrivate {
+        algorithm: hybrid_kem::HybridKemKeyAlgorithm,
+        key: hybrid_kem::HybridKemPrivateKey,
+    },
+    HybridKemPublic {
+        algorithm: hybrid_kem::HybridKemKeyAlgorithm,
+        key: hybrid_kem::HybridKemPublicKey,
     },
 }
 

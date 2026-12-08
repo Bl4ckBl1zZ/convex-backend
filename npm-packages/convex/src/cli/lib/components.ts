@@ -101,8 +101,10 @@ export type PushOptions = {
   warnOnSlowSchemaValidation: boolean;
   message: string | null;
   // `write` keeps the docs pointer in AGENTS.md and CLAUDE.md when a coding
-  // agent pushes; `hint` (deploy) only prints it and never touches a file.
+  // agent pushes (and on human `convex dev` runs when `allowHumanWrite` is
+  // true); `hint` (deploy) only prints it and never touches a file.
   agentDocsPointer: AgentDocsPointerMode;
+  allowHumanWrite?: boolean;
 };
 
 export async function runCodegen(
@@ -114,6 +116,19 @@ export async function runCodegen(
   await ensureHasConvexDependency(ctx, "codegen");
 
   const { configPath, projectConfig } = await readProjectConfig(ctx);
+  if (
+    !options.debug &&
+    !options.systemUdfs &&
+    options.codegenOnlyThisComponent === undefined
+  ) {
+    await syncAgentDocsPointerBeforePush({
+      dryRun: options.dryRun,
+      mode: "write",
+      configPath,
+      aiFilesConfig: projectConfig.aiFiles,
+      signedInWithDeployKey: commandUsesDeployKey(ctx),
+    });
+  }
   const functionsDirectoryPath = functionsDir(configPath, projectConfig);
 
   if (options.init) {
@@ -173,6 +188,7 @@ export async function runPush(ctx: Context, options: PushOptions) {
   await syncAgentDocsPointerBeforePush({
     dryRun: options.dryRun,
     mode: options.agentDocsPointer,
+    allowHumanWrite: options.allowHumanWrite ?? false,
     configPath,
     aiFilesConfig: projectConfig.aiFiles,
     signedInWithDeployKey: commandUsesDeployKey(ctx),

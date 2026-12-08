@@ -1708,12 +1708,10 @@ async fn shallow_merge<RT: Runtime>(
 
     system_table_guard(&table_name, false)?;
 
-    let document = UserFacingModel::new(tx, component.into())
+    UserFacingModel::new(tx, component.into())
         .patch(id, value)
         .await?;
-    Ok(serde_json::value::to_raw_value(
-        &document.to_uncommitted_internal_json(),
-    )?)
+    Ok(RawValue::NULL.to_owned())
 }
 
 #[fastrace::trace]
@@ -1751,12 +1749,10 @@ async fn replace<RT: Runtime>(
 
     system_table_guard(&table_name, false)?;
 
-    let document = UserFacingModel::new(tx, component.into())
+    UserFacingModel::new(tx, component.into())
         .replace(id, value)
         .await?;
-    Ok(serde_json::value::to_raw_value(
-        &document.to_uncommitted_internal_json(),
-    )?)
+    Ok(RawValue::NULL.to_owned())
 }
 
 #[fastrace::trace]
@@ -2200,12 +2196,8 @@ async fn read_page_from_query<RT: Runtime>(
                 if e.is_pagination_limit() {
                     page_status = Some(QueryPageStatus::SplitRequired);
                     if query.cursor().is_none() {
-                        // Intentionally drop ErrorMetadata because this should
-                        // be impossible, so we want to throw a system error instead.
-                        anyhow::bail!(
-                            "This should be impossible. Hit pagination limit before setting query \
-                             cursor: {e:?}"
-                        );
+                        // We hit a transaction limit before this query read any documents
+                        anyhow::bail!(e);
                     }
                     break;
                 }
