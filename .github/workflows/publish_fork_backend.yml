@@ -163,6 +163,12 @@ jobs:
   # takes the image just published. Dev goes first and must answer with the new
   # commit on `/version` before production is redeployed. The URLs are secrets:
   # each webhook deploys only its own stack, and none of them is named here.
+  #
+  # This job is the only thing that moves either stack to a new image. The
+  # production stack is a GitHub-sourced compose with Dokploy's watch path
+  # `self-hosted/docker/**`, so a merge redeploys it on its own only when the
+  # compose file changed; otherwise it would restart on the old `latest` the
+  # moment a PR merges, before this workflow has built anything.
   deploy:
     name: Deploy to Dev, then production
     needs: publish
@@ -189,12 +195,16 @@ jobs:
             fi
           done
 
-          # Dokploy's compose webhook takes a GitHub push payload; both stacks
-          # deploy on `main` with no watch paths.
+          # Dokploy's compose webhook takes a GitHub push payload on `main`.
+          # Production only deploys a push that touches its watch path
+          # (`self-hosted/docker/**`), so the payload names the compose file
+          # the stack runs: the new image is a change to what it deploys.
           trigger() {
             local stage=$1 webhook=$2 payload status
             payload=$(jq -n --arg sha "$GITHUB_SHA" \
-              '{ref: "refs/heads/main", after: $sha, commits: [],
+              '{ref: "refs/heads/main", after: $sha,
+                commits: [{id: $sha, added: [], removed: [],
+                  modified: ["self-hosted/docker/docker-compose.dokploy.yml"]}],
                 head_commit: {id: $sha, message: ("Backend image sha-" + $sha[0:12])}}')
             status=$(curl -sS -o /tmp/response -w '%{http_code}' --max-time 60 -X POST \
               -H 'content-type: application/json' -H 'x-github-event: push' \
@@ -207,7 +217,7 @@ jobs:
           # The backend answers /version with its image's commit. It must keep
           # answering it for a minute, so a crash after migrating fails here.
           await_version() {
-            local stage=$1 url=$2 deadline=$((SECONDS + 1500)) streak=0 version
+            local stage=$1 url=$2 deadline=$((SECONDS + 720)) streak=0 version
             while [ $SECONDS -lt $deadline ]; do
               version=$(curl -fsS --max-time 10 "${url%/}/version" 2>/dev/null || true)
               if [ "$version" = "$GITHUB_SHA" ]; then
@@ -218,14 +228,25 @@ jobs:
               fi
               sleep 10
             done
-            echo "::error::$stage did not come up on ${GITHUB_SHA:0:12} within 25 minutes (last /version: ${version:-no answer})."
+            echo "$stage did not come up on ${GITHUB_SHA:0:12} within 12 minutes (last /version: ${version:-no answer})."
+            return 1
+          }
+
+          # A Dokploy deploy can fail on a transient registry error (a layer
+          # GHCR answers "not found" for), which leaves the stack on its old
+          # image. Deploy each stage a second time before giving up.
+          deploy() {
+            local stage=$1 webhook=$2 url=$3
+            for attempt in 1 2; do
+              trigger "$stage" "$webhook"
+              await_version "$stage" "$url" && return 0
+            done
+            echo "::error::$stage did not come up on ${GITHUB_SHA:0:12} after two deploys."
             exit 1
           }
 
-          trigger Dev "$DEV_DEPLOY_WEBHOOK"
-          await_version Dev "$DEV_CONVEX_URL"
-          trigger Production "$PROD_DEPLOY_WEBHOOK"
-          await_version Production "$PROD_CONVEX_URL"
+          deploy Dev "$DEV_DEPLOY_WEBHOOK" "$DEV_CONVEX_URL"
+          deploy Production "$PROD_DEPLOY_WEBHOOK" "$PROD_CONVEX_URL"
 
           if [ -n "$PROD_APP_HEALTH_URL" ]; then
             for attempt in 1 2 3 4 5 6; do

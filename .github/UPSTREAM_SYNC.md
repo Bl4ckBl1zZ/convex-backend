@@ -28,9 +28,8 @@ git merge upstream/main
 .github/fork_workflows.sh --prune  # drop upstream workflows; see invariant 3
 ```
 
-**Merging to `main` deploys the new backend to Dev, then production.** Dokploy
-auto-deploys the profile on every push to `main`, so compose, SQL and dashboard
-changes go live on merge. Production and ModularBots Dev both run
+**Merging to `main` deploys the new backend to Dev, then production.** GitHub
+builds the image; Dokploy only pulls it. Production and ModularBots Dev both run
 `ghcr.io/bl4ckbl1zz/convex-backend:latest` with `pull_policy: always`, and
 neither sets `CONVEX_BACKEND_IMAGE`. After "Publish Fork Backend Image" moves
 `latest`, its `deploy` job:
@@ -38,6 +37,18 @@ neither sets `CONVEX_BACKEND_IMAGE`. After "Publish Fork Backend Image" moves
 1. Redeploys Dev through its Dokploy webhook and waits until Dev's `/version`
    answers with the merge commit for a minute.
 2. Redeploys production the same way, then checks the app's health endpoint.
+
+Each stage gets a second deploy if it is not up within 12 minutes; a GHCR layer
+pull can fail once and leave a stack on its old image.
+
+That job is the only thing that moves a stack to a new image. The production
+stack (a GitHub-sourced compose) has the Dokploy watch path
+`self-hosted/docker/**`, so a merge redeploys it on its own only when the
+compose profile, its SQL or the dashboard pin changed, and those changes go live
+on merge. Without the watch path, every merge restarted production at once on
+the old `latest`, before anything was built. That restart started the 2026-12-06
+search outage. The job's webhook payload names the compose file so it passes
+that filter. Dev is a raw compose and has no watch paths.
 
 A failure stops the job, and GitHub reports the failed run. Production keeps
 whatever it ran, unless the failure came after its redeploy. The job needs the
