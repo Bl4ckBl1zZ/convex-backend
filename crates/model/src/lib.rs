@@ -255,6 +255,7 @@ pub mod exports;
 pub mod external_packages;
 pub mod file_storage;
 pub mod fivetran_import;
+pub mod mirror_import;
 pub mod integrations;
 mod metrics;
 pub mod migrations;

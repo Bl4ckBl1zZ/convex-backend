@@ -4035,6 +4035,52 @@ impl<RT: Runtime> Application<RT> {
         Ok(())
     }
 
+    /// Applies mirror writes (`model::mirror_import`) in order, committing a
+    /// page whenever a transaction's limits are reached.
+    pub async fn apply_mirror_writes(
+        &self,
+        identity: &Identity,
+        writes: Vec<model::mirror_import::MirrorWrite>,
+        usage: FunctionUsageTracker,
+    ) -> anyhow::Result<()> {
+        let usage = usage.without_v1_database_ingress();
+        let mut tx = self
+            .database
+            .begin_with_usage(identity.clone(), usage.clone())
+            .await?;
+        for write in writes {
+            let result = model::mirror_import::MirrorImportModel::new(&mut tx)
+                .apply(write.clone())
+                .await;
+            match result {
+                Ok(()) => {},
+                Err(e) if e.is_pagination_limit() => {
+                    self.commit(tx, "mirror_write_page").await?;
+                    tx = self
+                        .database
+                        .begin_with_usage(identity.clone(), usage.clone())
+                        .await?;
+                    model::mirror_import::MirrorImportModel::new(&mut tx)
+                        .apply(write)
+                        .await?;
+                },
+                Err(e) => anyhow::bail!(e),
+            }
+        }
+        self.commit(tx, "app_mirror_writes").await?;
+        Ok(())
+    }
+
+    /// The root component's tables and their numbers, for a store that mints
+    /// ids for documents it mirrors here.
+    pub async fn mirror_table_numbers(
+        &self,
+        identity: &Identity,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, u32>> {
+        let mut tx = self.begin(identity.clone()).await?;
+        Ok(model::mirror_import::MirrorImportModel::new(&mut tx).table_numbers())
+    }
+
     pub async fn fivetran_truncate(
         &self,
         identity: &Identity,

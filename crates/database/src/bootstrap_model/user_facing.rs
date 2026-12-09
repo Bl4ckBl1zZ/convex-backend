@@ -8,6 +8,7 @@ use common::{
     bootstrap_model::components::ComponentState,
     components::ComponentId,
     document::{
+        CreationTime,
         DeveloperDocument,
         PackedDocument,
         PendingDocument,
@@ -195,6 +196,53 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
         )?;
         let document_id = self.tx.insert_pending_document(document).await?;
 
+        Ok(document_id.into())
+    }
+
+    /// Inserts a document under an id and creation time the caller chose
+    /// (the id's table number must be the table's): for keeping a copy of
+    /// another store's documents here with their ids, as a snapshot import
+    /// does.
+    pub async fn insert_with_id(
+        &mut self,
+        table: TableName,
+        id: DeveloperDocumentId,
+        creation_time: CreationTime,
+        value: impl Into<PendingValue> + Send,
+    ) -> anyhow::Result<DeveloperDocumentId> {
+        let value = value.into();
+        self.require_active_component().await?;
+        if self.tx.virtual_system_mapping().is_virtual_table(&table) || table.is_system() {
+            anyhow::bail!(ErrorMetadata::bad_request(
+                "InvalidTableName",
+                format!("{table} is not a table documents can be written to"),
+            ));
+        }
+        TableModel::new(self.tx)
+            .insert_table_metadata(self.namespace, &table)
+            .await?;
+        let table_id = self
+            .tx
+            .table_mapping()
+            .namespace(self.namespace)
+            .name_to_id_user_input()(table.clone())?;
+        anyhow::ensure!(
+            id.table() == table_id.table_number,
+            ErrorMetadata::bad_request(
+                "TableNumberMismatch",
+                format!(
+                    "{id} has table number {}, but {table} has {}",
+                    id.table(),
+                    table_id.table_number
+                ),
+            )
+        );
+        let document = PendingDocument::new(
+            ResolvedDocumentId::new(table_id.tablet_id, id),
+            creation_time,
+            value,
+        )?;
+        let document_id = self.tx.insert_pending_document(document).await?;
         Ok(document_id.into())
     }
 
