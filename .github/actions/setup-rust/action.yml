@@ -75,8 +75,7 @@ runs:
     - name: Install native build dependencies
       shell: bash
       if: runner.os == 'Linux'
-      run:
-        sudo apt-get install pkg-config libsodium-dev libssl-dev libsnappy-dev
+      run: sudo apt-get install pkg-config libssl-dev libsnappy-dev
 
     # A pkg-config entry lets librocksdb-sys link the runner AMI's prebuilt library.
     - name: Make prebuilt rocksdb discoverable via pkg-config
@@ -127,7 +126,6 @@ runs:
             echo "ROCKSDB_COMPILE=1" >> "$GITHUB_ENV"
           fi
           echo "SNAPPY_LIB_DIR=/usr/lib/$(uname -m)-linux-gnu" >> $GITHUB_ENV
-          echo "SODIUM_USE_PKG_CONFIG=1" >> $GITHUB_ENV
           echo "ROCKSDB_LIB_DIR=/usr/lib" >> $GITHUB_ENV
           if command -v ld.mold >/dev/null; then
             # Link with mold: faster and lighter than rust-lld/bfd, which

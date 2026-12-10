@@ -13,6 +13,7 @@ import { useLinkAgentClaim } from "api/agents";
 import { useProfile } from "api/profile";
 import { useTeams } from "api/teams";
 import { useCreateTeamModalOpen } from "hooks/useCreateTeamModal";
+import { ClaimAccount } from "./ClaimAccount";
 
 export const CLAIM_TOKEN_COOKIE = "agent_claim_token";
 
@@ -73,11 +74,11 @@ export function ClaimAgent() {
           Give this code to your agent to finish connecting it. Once you've
           copied it, you can close this page.
         </p>
-        <Callout variant="instructions">
+        <Callout variant="instructions" className="mt-0 max-w-none">
           Only give this code to an agent you started yourself. Convex never
           asks for it by email, chat, or on another website.
         </Callout>
-        <div className="flex justify-center">
+        <div className="flex justify-center py-2">
           <Button
             variant="unstyled"
             title="Copy code"
@@ -119,7 +120,7 @@ export function ClaimAgent() {
     content = (
       <>
         <h3>Connect an AI agent</h3>
-        <Callout variant="error">
+        <Callout variant="error" className="mt-0 max-w-none">
           This link is missing its claim token. Ask your agent to start
           connecting to Convex again, and open the new link it gives you.
         </Callout>
@@ -179,7 +180,11 @@ export function ClaimAgent() {
             />
           )}
         </div>
-        {submitError && <Callout variant="error">{submitError}</Callout>}
+        {submitError && (
+          <Callout variant="error" className="mt-0 max-w-none">
+            {submitError}
+          </Callout>
+        )}
         <Button
           onClick={submit}
           loading={isSubmitting}
@@ -198,8 +203,9 @@ export function ClaimAgent() {
         <title>Connect an AI agent | Convex Dashboard</title>
       </Head>
       <div className="flex flex-col items-center gap-4 px-4 py-12">
-        <div className="flex w-full max-w-xl">
+        <div className="flex w-full max-w-xl flex-wrap items-center justify-between gap-4">
           <ConvexLogo />
+          <ClaimAccount />
         </div>
         <Sheet className="flex w-full max-w-xl flex-col gap-4">{content}</Sheet>
       </div>

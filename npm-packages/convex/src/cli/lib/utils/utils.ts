@@ -10,6 +10,7 @@ import { spawn } from "child_process";
 import { InvalidArgumentError } from "commander";
 import fetchRetryFactory, { RequestInitRetryParams } from "fetch-retry";
 import { Context, ErrorType } from "../../../bundler/context.js";
+import { ConvexError } from "../../../values/index.js";
 import {
   failExistingSpinner,
   logError,
@@ -149,6 +150,30 @@ export function permissionDeniedErrorMessage(
     msg = `${msg}\n${advice}`;
   }
   return msg;
+}
+
+/**
+ * The text a function chose to fail with: the data of a `ConvexError` when
+ * it is a string, or its `message` when it is an object with one. Returns
+ * `null` for any other error, which callers print in full.
+ */
+export function convexErrorMessage(err: unknown): string | null {
+  if (!(err instanceof ConvexError)) {
+    return null;
+  }
+  const data: unknown = err.data;
+  if (typeof data === "string") {
+    return data;
+  }
+  if (
+    typeof data === "object" &&
+    data !== null &&
+    "message" in data &&
+    typeof data.message === "string"
+  ) {
+    return data.message;
+  }
+  return null;
 }
 
 export function parsePositiveInteger(value: string) {
@@ -1417,7 +1442,10 @@ export function deploymentFetch(
       );
     }
   };
-  return (resource: RequestInfo | URL, options: RequestInit | undefined) => {
+  return async (
+    resource: RequestInfo | URL,
+    options: RequestInit | undefined,
+  ) => {
     const url =
       resource instanceof URL
         ? resource.pathname
@@ -1425,7 +1453,15 @@ export function deploymentFetch(
           ? new URL(resource, deploymentUrl)
           : new URL(resource.url, deploymentUrl);
 
-    const headers = new Headers(options?.headers || {});
+    // A `Request`, which is what the typed client passes, carries its own
+    // method, body and headers. Its body is a stream that the first attempt
+    // would consume, so it is buffered here and every retry sends the buffer.
+    const request = resource instanceof Request ? resource : undefined;
+    const method = options?.method ?? request?.method;
+    const body =
+      options?.body ??
+      (request?.body ? await request.arrayBuffer() : undefined);
+    const headers = new Headers(options?.headers ?? request?.headers ?? {});
     if (!headers.has("Authorization")) {
       headers.set("Authorization", `Convex ${adminKey}`);
     }
@@ -1435,18 +1471,20 @@ export function deploymentFetch(
     if (!headers.has("Convex-Client")) {
       headers.set("Convex-Client", `npm-cli-${version}`);
     }
-    const func = throwingFetch(url, {
+    return throwingFetch(url, {
       retryDelay,
       retryOn: deploymentFetchRetryOn(
         onErrorWithAttempt,
-        options?.method,
+        method,
         maxRetries,
         shouldRetry,
       ),
+      ...(request && { signal: request.signal }),
       ...options,
+      ...(method !== undefined && { method }),
+      ...(body !== undefined && { body }),
       headers,
     });
-    return func;
   };
 }
 

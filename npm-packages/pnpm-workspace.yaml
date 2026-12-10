@@ -211,6 +211,9 @@ minimumReleaseAgeExclude:
   - "@pierre/trees@1.0.0"
   # First-party publish; 0.0.99 is newer than the age gate.
   - "@convex-dev/auth@0.0.99"
+  # Security fix for the websocket-driver DoS and memory exhaustion advisories
+  # (GHSA-mxfr-rg9v-vp3c, GHSA-pgmr-8h6h-x8vv).
+  - websocket-driver@0.8.3
 
 # Keep react and react-dom out of pnpm's hoisted fallback layer. The workspace
 # has both React 18 (the demos) and React 19 (the dashboards), and
@@ -338,9 +341,40 @@ overrides:
   "rimraf@^6.0.0 <6.1.4>glob@^13.0.0": ^14.0.7
   "sucrase@^3.0.0 <3.35.1>glob@^10.0.0": ^14.0.7
   "sync-content@^2.0.0 <2.0.5>glob@^11.0.0": ^14.0.7
+  # GHSA-c859-jr93-m5j4 and GHSA-g3hv-75wg-m249 are fixed only in minimatch
+  # 11, which removed makeRe(), Minimatch#regexp, matchOne() and the AST class,
+  # and keeps Minimatch.set only as strings and Matchers. Each package below
+  # only calls minimatch(), match(), or new Minimatch() with match() and
+  # negate. @typescript-eslint/typescript-estree 8.73.0, @ts-morph/common
+  # 0.29.1, readdir-glob 4, tshy 4 and ignore-walk 9.0.1 moved to minimatch 11
+  # upstream with the same call sites. Each override covers only the parent
+  # versions checked and the minimatch major that those versions request.
+  # minimatch stays on 7, 9 or 10 for @verdaccio/core and @verdaccio/utils
+  # (makeRe()), eslint-plugin-import-x 4.16 (makeRe()), typedoc 0.24
+  # (matchOne()) and depcheck (the default export, removed in minimatch 9).
+  "@expo/fingerprint@^0.19.0>minimatch@^10.0.0": ^11.0.10
+  "@ts-morph/common@^0.28.0>minimatch@^10.0.0": ^11.0.10
+  "@typescript-eslint/typescript-estree@^7.0.0>minimatch@^9.0.0": ^11.0.10
+  "@typescript-eslint/typescript-estree@^8.0.0 <8.73.0>minimatch@^9.0.0": ^11.0.10
+  "@typescript-eslint/typescript-estree@^8.0.0 <8.73.0>minimatch@^10.0.0": ^11.0.10
+  "@vercel/python-analysis@^0.11.0>minimatch@^10.0.0": ^11.0.10
+  "ignore-walk@^6.0.0>minimatch@^9.0.0": ^11.0.10
+  "readdir-glob@^3.0.0>minimatch@^10.0.0": ^11.0.10
+  "skott@^0.35.0>minimatch@^9.0.0": ^11.0.10
+  "tshy@^3.0.0>minimatch@^10.0.0": ^11.0.10
+  # The node-tar advisories against tar 7 are fixed only in tar 8, which drops
+  # the callbacks and Node.js streams that every @mapbox/node-pre-gyp release
+  # uses. Its only dependent, @vercel/nft, loads the main module and
+  # lib/util/{versioning,napi}. Only the install, package and testpackage
+  # commands require tar, and the main module loads them when its CLI runs one.
+  "@mapbox/node-pre-gyp@^2.0.0>tar": "-"
   # domain-browser switched away from MIT after 4.22.0 (was a Rush
   # preferredVersions pin in common-versions.json).
   domain-browser: 4.22.0
+  # The bundle-analyzer test fixture lists external-lib with a registry
+  # version so `shouldMarkExternal` in convex/src/bundler/external.ts marks it
+  # external. No such package is published; install the fixture's local copy.
+  external-lib: "link:./@convex-dev/bundle-analyzer/tests/fixture/packages/external-lib"
   "@ai-sdk/provider-utils@>=3.0.0 <3.0.28": ^3.0.28
   "@babel/core@>=7.0.0 <7.29.6": ^7.29.6
   "@clerk/backend@>=2.0.0 <2.33.3": ^2.33.3
@@ -374,7 +408,9 @@ overrides:
   "brace-expansion@>=2.0.0 <2.1.7": 2.1.7
   "brace-expansion@>=5.0.0 <5.0.12": 5.0.12
   "browserslist@>=4.0.0 <4.28.7": ^4.28.7
-  "websocket-driver@0.7.4": ^0.7.5
+  # Past sockjs's ^0.7.4 range: 0.8.0's one breaking change disables the
+  # draft-75/76 protocols by default, which webpack-dev-server clients don't use.
+  "websocket-driver@>=0.7.0 <0.8.0": 0.8.3
   "colord@>=2.0.0 <2.9.4": ^2.9.4
   "cross-spawn@>=6.0.0 <6.0.8": ^6.0.8
   "cross-spawn@>=7.0.0 <7.1.1": ^7.1.1
@@ -468,8 +504,6 @@ overrides:
   "svgo@>=4.0.0 <4.1.0": ^4.1.0
   "tar-fs@>=2.0.0 <2.1.3": 2.1.3
   "tar-fs@>=3.0.0 <3.0.9": 3.0.9
-  "tar@>=6.0.0 <7.5.7": ^7.5.24
-  "tar@>=7.5.7 <7.5.24": ^7.5.24
   "terser@>=5.0.0 <5.51.3": ^5.51.3
   "tinypool@>=1.0.0 <2.1.2": ^2.1.2
   "valibot@>=1.0.0 <1.4.2": ^1.4.2
