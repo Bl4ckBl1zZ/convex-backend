@@ -82,6 +82,22 @@ services:
       SCHEDULED_JOB_EXECUTION_PARALLELISM: ${SCHEDULED_JOB_EXECUTION_PARALLELISM:-32}
       MAX_BYTES_WRITTEN_PER_SECOND: ${MAX_BYTES_WRITTEN_PER_SECOND:-16777216}
       MAX_ARCHIVE_CACHE_SIZE_BYTES: ${MAX_ARCHIVE_CACHE_SIZE_BYTES:-1073741824}
+      # The app opts its hot modules into context reuse. An isolate that holds
+      # one module's context is skipped for every other request, so the pool
+      # grows to its cap (it reached the default 300 within two hours, 3.2 GiB
+      # RSS). 192 covers the limits above with one nested call each:
+      # 64 queries + 2 x 32 mutations + 2 x 32 V8 actions.
+      MAX_ISOLATE_WORKERS: ${MAX_ISOLATE_WORKERS:-192}
+      # Isolates running JavaScript at once, a little below the host's 16
+      # threads, which it shares with Postgres and the other stacks. Waiting
+      # on the database or fetch does not hold a slot.
+      FUNRUN_ISOLATE_ACTIVE_THREADS: ${FUNRUN_ISOLATE_ACTIVE_THREADS:-12}
+      # Query/mutation JavaScript time limit (upstream 1 s). Builds on the
+      # shared host starve CPU and failed unrelated sweeps and rollups at 1 s.
+      DATABASE_UDF_USER_TIMEOUT_SECONDS: ${DATABASE_UDF_USER_TIMEOUT_SECONDS:-5}
+      # The backend uses glibc malloc with ~340 threads; cap its arenas so
+      # freed memory is reused instead of fragmenting across up to 128 arenas.
+      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-4}
     depends_on:
       postgres18:
         condition: service_healthy
