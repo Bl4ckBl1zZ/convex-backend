@@ -26,6 +26,7 @@ use anyhow::{
 };
 use common::{
     components::{
+        CanonicalizedComponentModulePath,
         ComponentId,
         ComponentPath,
     },
@@ -160,6 +161,7 @@ use crate::{
     context_cache::{
         ContextCache,
         ContextReadSet,
+        SavedContextKind,
     },
     environment::{
         helpers::{
@@ -719,21 +721,75 @@ impl<RT: Runtime, S: ActionInnerProvider<RT>> ActionEnvironment<RT, S> {
     ) -> anyhow::Result<S::Outcome> {
         let start_unix_timestamp = self.provider.rt().unix_timestamp();
 
-        let (handle, state, mut timeout) =
+        let (handle, mut state, mut timeout) =
             isolate.start_request(context_cache, permit, self).await?;
         if let Some(tx) = function_started {
             _ = tx.send(());
         }
-        scope!(let handle_scope, isolate.isolate());
-        let v8_context = context_cache.get_or_create_fresh_context(handle_scope);
-        let context_scope = &mut v8::ContextScope::new(handle_scope, v8_context);
 
-        let mut isolate_context = RequestScope::new(context_scope, handle.clone(), state, true)?;
+        // A module that exports `experimental_reuseContext` keeps its evaluated
+        // context between calls, as queries and mutations can: the next call
+        // of an action in the same module, on this isolate, skips loading and
+        // evaluating its module graph. The context is reused only when this
+        // call's initialization read exactly what the saved one did (modules,
+        // source package, config, environment variables).
+        let reuse_context = request_params.path_and_args.reuse_context();
+        let module_path = {
+            let path = request_params.path_and_args.path();
+            CanonicalizedComponentModulePath {
+                component: path.component,
+                module_path: path.udf_path.module().clone(),
+            }
+        };
+        let mut initialization = ActionInitialization::Pending;
+        let mut init_read_set = None;
+        let mut reused = None;
+        if reuse_context {
+            match state
+                .environment
+                .provider
+                .initialize_with_read_set(&mut timeout)
+                .await
+            {
+                Ok(read_set) => {
+                    if let Some(read_set) = &read_set
+                        && let Some((context, module_map, saved_read_set)) = context_cache
+                            .take_reused_context(SavedContextKind::Action, &module_path)
+                        && saved_read_set.same_reads(read_set)
+                    {
+                        reused = Some((context, module_map));
+                    }
+                    init_read_set = read_set;
+                    initialization = ActionInitialization::Done;
+                },
+                Err(e) => initialization = ActionInitialization::Failed(e),
+            }
+            metrics::log_reusable_context_init(UdfType::Action, reused.is_some());
+        }
+
+        scope!(let handle_scope, isolate.isolate());
+        let mut context_scope;
+        let mut isolate_context = if let Some((context, module_map)) = reused {
+            let v8_context = v8::Local::new(handle_scope, context);
+            context_scope = v8::ContextScope::new(handle_scope, v8_context);
+            RequestScope::with_existing_context(
+                &mut context_scope,
+                handle.clone(),
+                state,
+                true,
+                module_map,
+            )
+        } else {
+            let v8_context = context_cache.get_or_create_fresh_context(handle_scope);
+            context_scope = v8::ContextScope::new(handle_scope, v8_context);
+            RequestScope::new(&mut context_scope, handle.clone(), state, true)?
+        };
         let mut result = Self::run_action_inner(
             &mut isolate_context,
             &mut timeout,
             request_params.clone(),
             cancellation,
+            initialization,
         )
         .await;
 
@@ -755,9 +811,36 @@ impl<RT: Runtime, S: ActionInnerProvider<RT>> ActionEnvironment<RT, S> {
                 result = Err(e);
             },
         }
-        self = isolate_context.take_environment();
+        self = isolate_context
+            .take_state()
+            .context("Lost RequestState?")?
+            .environment;
         let execution_time = timeout.into_function_execution_time(UdfType::Action);
         let dangling_task_counts = self.dangling_task_counts();
+
+        // Keep the context only after a clean finish with nothing left
+        // running: no pending task of any kind (fetches, timers, runQuery or
+        // runMutation calls), so no work of this call can resume in the next.
+        if reuse_context
+            && let Ok(Ok(_)) = result
+            && self.task_promise_resolvers.is_empty()
+            && let Some(read_set) = init_read_set
+        {
+            let module_map = isolate_context
+                .take_module_map()
+                .context("Lost ModuleMap?")?;
+            let v8_scope = isolate_context.scope();
+            let context = v8_scope.get_current_context();
+            context_cache.save_context(
+                SavedContextKind::Action,
+                module_path,
+                v8::Global::new(v8_scope, context),
+                module_map,
+                read_set,
+            );
+        }
+        drop(isolate_context);
+
         finish_action(
             self.provider,
             dangling_task_counts,
@@ -774,13 +857,18 @@ impl<RT: Runtime, S: ActionInnerProvider<RT>> ActionEnvironment<RT, S> {
         timeout: &mut Timeout<RT>,
         request_params: ActionRequestParams,
         cancellation: BoxFuture<'_, ()>,
+        initialization: ActionInitialization,
     ) -> anyhow::Result<Result<ConvexValue, JsError>> {
         let handle = isolate.handle();
         scope!(let v8_scope, isolate.scope());
         let mut scope = RequestScope::<RT, Self>::enter(v8_scope);
-        {
-            let state = scope.state_mut()?;
-            state.environment.provider.initialize(timeout).await?;
+        match initialization {
+            ActionInitialization::Pending => {
+                let state = scope.state_mut()?;
+                state.environment.provider.initialize(timeout).await?;
+            },
+            ActionInitialization::Done => {},
+            ActionInitialization::Failed(e) => return Err(e),
         }
         let (path, arguments, _) = request_params.path_and_args.consume();
 
@@ -1385,6 +1473,14 @@ fn add_warnings_to_log_lines<RT: Runtime, S: ActionInnerProvider<RT>>(
         provider.trace_system(warning)?;
     }
     Ok(())
+}
+
+/// Whether `run_action` already initialized the action's provider before
+/// choosing its context (it does when the module reuses its context).
+enum ActionInitialization {
+    Pending,
+    Done,
+    Failed(anyhow::Error),
 }
 
 pub fn dangling_task_counts<'a>(
