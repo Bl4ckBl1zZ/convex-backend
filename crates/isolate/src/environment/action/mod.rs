@@ -818,12 +818,18 @@ impl<RT: Runtime, S: ActionInnerProvider<RT>> ActionEnvironment<RT, S> {
         let execution_time = timeout.into_function_execution_time(UdfType::Action);
         let dangling_task_counts = self.dangling_task_counts();
 
-        // Keep the context only after a clean finish with nothing left
-        // running: no pending task of any kind (fetches, timers, runQuery or
-        // runMutation calls), so no work of this call can resume in the next.
+        // Keep the context only after a clean finish. A pending timer is
+        // allowed: its sleep task is aborted with this call's environment and
+        // its promise never settles, so the callback can never run in a later
+        // call (a lease heartbeat that was cleared still leaves one). Any
+        // other pending task (fetch, runQuery, runMutation, storage) means the
+        // handler returned without awaiting work it started; don't keep that.
         if reuse_context
             && let Ok(Ok(_)) = result
-            && self.task_promise_resolvers.is_empty()
+            && self
+                .task_promise_resolvers
+                .values()
+                .all(|(_, task)| matches!(task, TaskType::Sleep))
             && let Some(read_set) = init_read_set
         {
             let module_map = isolate_context
