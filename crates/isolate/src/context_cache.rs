@@ -31,9 +31,19 @@ use crate::{
     module_map::ModuleMap,
 };
 
+/// What kind of function a saved context ran. A context is only reused by a
+/// function of the same kind: queries and mutations run in a different
+/// environment from actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedContextKind {
+    DatabaseUdf,
+    Action,
+}
+
 enum SavedContext {
     Fresh(v8::Global<v8::Context>),
     DatabaseUdf {
+        kind: SavedContextKind,
         module_path: CanonicalizedComponentModulePath,
         context: v8::Global<v8::Context>,
         module_map: ModuleMap,
@@ -54,7 +64,7 @@ pub struct CachedContexts {
 }
 
 struct CachedContextsInner {
-    saved_database_udf_context: Option<CanonicalizedComponentModulePath>,
+    saved_database_udf_context: Option<(SavedContextKind, CanonicalizedComponentModulePath)>,
 }
 
 pub struct ContextReadSet {
@@ -66,6 +76,27 @@ pub struct ContextReadSet {
         IntervalSet,
         Sha256Digest,
     )>,
+}
+
+impl ContextReadSet {
+    /// Whether `other` read the same ranges and found the same data, so a
+    /// context initialized after these reads can serve a request that made
+    /// `other`.
+    pub(crate) fn same_reads(&self, other: &ContextReadSet) -> bool {
+        self.range_hashes.len() == other.range_hashes.len()
+            && self.range_hashes.iter().zip(&other.range_hashes).all(
+                |(
+                    (ns_a, index_a, table_a, intervals_a, hash_a),
+                    (ns_b, index_b, table_b, intervals_b, hash_b),
+                )| {
+                    ns_a == ns_b
+                        && index_a == index_b
+                        && table_a == table_b
+                        && hash_a == hash_b
+                        && intervals_a.iter().eq(intervals_b.iter())
+                },
+            )
+    }
 }
 
 impl ContextCache {
@@ -115,31 +146,37 @@ impl ContextCache {
 
     pub(crate) fn save_context(
         &mut self,
+        kind: SavedContextKind,
         module_path: CanonicalizedComponentModulePath,
         context: v8::Global<v8::Context>,
         module_map: ModuleMap,
         read_set: ContextReadSet,
     ) {
         self.saved_context = Some(SavedContext::DatabaseUdf {
+            kind,
             module_path: module_path.clone(),
             context,
             module_map,
             read_set,
         });
-        self.cached_contexts.inner.lock().saved_database_udf_context = Some(module_path);
+        self.cached_contexts.inner.lock().saved_database_udf_context = Some((kind, module_path));
     }
 
     pub(crate) fn take_reused_context(
         &mut self,
+        kind: SavedContextKind,
         module_path: &CanonicalizedComponentModulePath,
     ) -> Option<(v8::Global<v8::Context>, ModuleMap, ContextReadSet)> {
         if let Some(SavedContext::DatabaseUdf {
+            kind: saved_kind,
             module_path: saved_path,
             ..
         }) = &self.saved_context
+            && *saved_kind == kind
             && saved_path == module_path
         {
             let Some(SavedContext::DatabaseUdf {
+                kind: _,
                 module_path: _,
                 context,
                 module_map,
@@ -165,9 +202,17 @@ impl CachedContexts {
         let this = self.inner.lock();
         match &request.inner {
             RequestType::Udf { request: inner, .. } if inner.path_and_args.reuse_context() => {
-                request
-                    .module()
-                    .is_some_and(|m| this.saved_database_udf_context.as_ref() == Some(&m))
+                request.module().is_some_and(|m| {
+                    this.saved_database_udf_context.as_ref()
+                        == Some(&(SavedContextKind::DatabaseUdf, m))
+                })
+            },
+            RequestType::Action { request: inner, .. }
+                if inner.params.path_and_args.reuse_context() =>
+            {
+                request.module().is_some_and(|m| {
+                    this.saved_database_udf_context.as_ref() == Some(&(SavedContextKind::Action, m))
+                })
             },
             // Prefer routing other requests to isolates that don't have warmed contexts
             _ => this.saved_database_udf_context.is_none(),
