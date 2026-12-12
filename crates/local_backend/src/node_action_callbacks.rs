@@ -35,7 +35,7 @@ use common::{
         ExtractClientVersion,
         HttpResponseError,
     },
-    knobs::V8_ACTION_USER_TIMEOUT,
+    knobs::MAX_ACTION_USER_TIMEOUT,
     runtime::UnixTimestamp,
     types::{
         AttributionClaims,
@@ -142,6 +142,28 @@ pub async fn create_service_token(
         .mint_ai_gateway_jwt(&identity, attribution, &context.request_id)
         .await?;
     Ok(Json(CreateServiceTokenResponse { token }))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignJwtResponse {
+    pub token: String,
+}
+
+/// Takes the `ctx.auth.signJwt` arguments (`claims`, `expiresInSeconds`).
+pub async fn sign_jwt(
+    MtState(st): MtState<LocalAppState>,
+    ExtractActionIdentity {
+        identity,
+        component_id,
+    }: ExtractActionIdentity,
+    Json(args): Json<JsonValue>,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    let token = st
+        .application
+        .sign_deployment_jwt(identity, component_id, args)
+        .await?;
+    Ok(Json(SignJwtResponse { token }))
 }
 
 #[derive(Serialize)]
@@ -650,9 +672,8 @@ async fn check_actions_token(
         .to_str()
         .context("Callback token must be an ASCII string")?;
 
-    // Tokens are valid for 2x the action timeout, which should be more than enough
-    // assuming the timeout measures in tens of seconds.
-    let validity = 2 * *V8_ACTION_USER_TIMEOUT;
+    // Tokens are valid for 2x the longest action timeout across V8 and Node.
+    let validity = 2 * *MAX_ACTION_USER_TIMEOUT;
     st.application
         .key_broker()
         .check_action_token(&token.to_owned(), validity)

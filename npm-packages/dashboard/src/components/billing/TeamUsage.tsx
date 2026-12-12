@@ -1,9 +1,10 @@
 import { BusinessPlanSummary } from "components/billing/PlanSummary";
 import { useUsageByPricingPeriod } from "hooks/useUsageByPricingPeriod";
 import { useLaunchDarkly } from "hooks/useLaunchDarkly";
-import { usePostHog } from "hooks/usePostHog";
+import { UsageMetricKey, usePostHog } from "hooks/usePostHog";
 import { Sheet } from "@ui/Sheet";
 import { Spinner } from "@ui/Spinner";
+import { UsageChartSkeleton } from "./UsageChartSkeleton";
 import { Button } from "@ui/Button";
 import { SegmentedControl } from "@ui/SegmentedControl";
 import { TeamResponse } from "generatedApi";
@@ -25,13 +26,18 @@ import sumBy from "lodash/sumBy";
 import { Period } from "elements/UsagePeriodSelector";
 import { useRouter } from "next/router";
 import { Link } from "@ui/Link";
-import { ExternalLinkIcon } from "@radix-ui/react-icons";
+import {
+  ChatBubbleIcon,
+  ChevronRightIcon,
+  ExternalLinkIcon,
+} from "@radix-ui/react-icons";
+import { useFeedbackFormOpen, usageFeedback } from "elements/FeedbackForm";
 import { DateRange, useCurrentBillingPeriod } from "api/usage";
 import { cn } from "@ui/cn";
 import { usePagination } from "hooks/usePagination";
 import { PaginationControls } from "elements/PaginationControls";
 import { useProfile } from "api/profile";
-import { formatQuantity } from "./lib/formatQuantity";
+import { QuantityType, formatQuantity } from "./lib/formatQuantity";
 import {
   DATABASE_STORAGE_CATEGORIES,
   CATEGORY_RENAMES,
@@ -58,7 +64,14 @@ import {
   TeamUsageByFunctionChart,
 } from "./TeamUsageByFunctionChart";
 import { UsageBarChart, UsageStackedBarChart } from "./UsageBarChart";
+import { UsageChartPeriodContext } from "./DailyChart";
+import {
+  UsageCsvExportContext,
+  useUsageCsvExportButton,
+} from "./ExportCsvButton";
 import { UsageByProjectChart } from "./UsageByProjectChart";
+import { UsageByFunctionChart } from "./UsageByFunctionChart";
+import { FunctionBreakdownMovedNotice } from "./FunctionBreakdownMovedNotice";
 import { UsageByTableChart } from "./UsageByTableChart";
 import {
   UsageChartUnavailable,
@@ -68,7 +81,6 @@ import {
 import { TeamUsageToolbar } from "./TeamUsageToolbar";
 import {
   GroupBy,
-  BusinessGroupBy,
   BusinessDatabaseGroupBy,
   DeploymentGroupBy,
   GroupBySelector,
@@ -79,11 +91,16 @@ import {
   DEPLOYMENT_GROUP_BY_OPTIONS,
   AI_GATEWAY_GROUP_BY_OPTIONS,
   AiGatewayGroupBy,
+  FunctionGroupBy,
+  BusinessFunctionGroupBy,
+  FUNCTION_GROUP_BY_OPTIONS,
+  BUSINESS_FUNCTION_GROUP_BY_OPTIONS,
 } from "./GroupBySelector";
 import { ProjectLink } from "./ProjectLink";
 import {
   useUsageTeamSummary,
   useUsageTeamMetricsByFunction,
+  useFunctionUsagePerDay,
   useDatabaseStoragePerDayByProjectAndClass,
   useDatabaseStoragePerDayByTable,
   useDocumentCountPerDayByTable,
@@ -105,6 +122,7 @@ import {
   useUsageTeamDeploymentCountByStatus,
   DailyMetric,
   DailyMetricByProject,
+  DailyFunctionMetrics,
   DailyPerTagMetrics,
   DailyPerTagMetricsByProject,
   DailyPerTagMetricsByProjectAndClass,
@@ -207,9 +225,15 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
         } as const)
       : selectedBillingPeriod;
 
-  const billingPeriodRange = shownBillingPeriod
-    ? { from: shownBillingPeriod.from, to: shownBillingPeriod.to }
-    : null;
+  const shownFrom = shownBillingPeriod?.from;
+  const shownTo = shownBillingPeriod?.to;
+  const billingPeriodRange = useMemo(
+    () =>
+      shownFrom !== undefined && shownTo !== undefined
+        ? { from: shownFrom, to: shownTo }
+        : null,
+    [shownFrom, shownTo],
+  );
   const isCurrentBillingPeriod = isCurrentBillingPeriodRange(
     billingPeriodRange,
     currentBillingPeriod,
@@ -217,6 +241,7 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
   const dateRange = isCurrentBillingPeriod ? null : billingPeriodRange;
 
   const { subscription } = useTeamOrbSubscription(team?.id);
+  const [, setFeedbackOpen] = useFeedbackFormOpen();
 
   const prices = useTeamPrices(team.id, billingPeriodRange);
   const pricing = getUsagePricing(prices, billingPeriodRange);
@@ -229,7 +254,17 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
   // A project slug resolves to its ID asynchronously; until then, usage
   // queries would read the whole team's usage.
   const projectPending = !!query.projectSlug && projectId === null;
-  const { dashboardShowCashUsage } = useLaunchDarkly();
+  const {
+    dashboardShowCashUsage,
+    usageHideFunctionBreakdown,
+    usageDailySpendChart,
+  } = useLaunchDarkly();
+  // Prices load only with dashboardShowCashUsage.
+  const showDailySpend =
+    dashboardShowCashUsage &&
+    usageDailySpendChart &&
+    !isFiltered &&
+    pricing.status !== "unavailable";
   const pricedUsage = useUsageByPricingPeriod({
     teamId: team.id,
     pricing,
@@ -291,34 +326,44 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
             "Usage"
           )}
         </h2>
-        {subscription !== undefined && (
-          <div className="flex gap-2">
-            {subscription && team.managedBy !== "vercel" && (
+        <div className="flex gap-2">
+          <Button
+            variant="neutral"
+            icon={<ChatBubbleIcon />}
+            size="xs"
+            onClick={() => setFeedbackOpen(usageFeedback)}
+          >
+            Send Feedback
+          </Button>
+          {subscription !== undefined && (
+            <>
+              {subscription && team.managedBy !== "vercel" && (
+                <Button
+                  href={`/t/${team?.slug}/settings/invoices`}
+                  variant="neutral"
+                  icon={<ExternalLinkIcon />}
+                  className="animate-fadeInFromLoading"
+                  size="xs"
+                >
+                  View Invoices
+                </Button>
+              )}
               <Button
-                href={`/t/${team?.slug}/settings/invoices`}
+                href={`/t/${team?.slug}/settings/billing`}
                 variant="neutral"
                 icon={<ExternalLinkIcon />}
                 className="animate-fadeInFromLoading"
                 size="xs"
               >
-                View Invoices
+                {subscription ? "View Subscription" : "Upgrade Subscription"}
               </Button>
-            )}
-            <Button
-              href={`/t/${team?.slug}/settings/billing`}
-              variant="neutral"
-              icon={<ExternalLinkIcon />}
-              className="animate-fadeInFromLoading"
-              size="xs"
-            >
-              {subscription ? "View Subscription" : "Upgrade Subscription"}
-            </Button>
-          </div>
-        )}
+            </>
+          )}
+        </div>
       </div>
 
       {currentBillingPeriod !== undefined && shownBillingPeriod !== null && (
-        <>
+        <UsageChartPeriodContext.Provider value={billingPeriodRange}>
           <TeamUsageToolbar
             {...{
               shownBillingPeriod,
@@ -363,14 +408,26 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
                   subscriptionLoading={subscription === undefined}
                   showEntitlements={showEntitlements}
                   isCurrentBillingPeriod={isCurrentBillingPeriod}
+                  showDailySpend={showDailySpend}
+                  aiGatewayCostByDay={aiGatewayCostByDay}
                 />
-                <FunctionBreakdownSection
-                  team={team}
-                  dateRange={dateRange}
-                  projectId={projectId}
-                  componentPrefix={componentPrefix}
-                  shownBillingPeriod={shownBillingPeriod}
-                />
+                {usageHideFunctionBreakdown ? (
+                  <TeamUsageSection
+                    header={<h3 className="py-2">Breakdown by function</h3>}
+                  >
+                    <FunctionBreakdownMovedNotice
+                      isBusinessPlan={isBusinessPlanType}
+                    />
+                  </TeamUsageSection>
+                ) : (
+                  <FunctionBreakdownSection
+                    team={team}
+                    dateRange={dateRange}
+                    projectId={projectId}
+                    componentPrefix={componentPrefix}
+                    shownBillingPeriod={shownBillingPeriod}
+                  />
+                )}
               </div>
 
               {/* Detail pane */}
@@ -497,7 +554,7 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
               </div>
             </div>
           </div>
-        </>
+        </UsageChartPeriodContext.Provider>
       )}
     </div>
   );
@@ -686,34 +743,6 @@ function DeploymentCountUsage({
       onwards.
     </p>
   );
-  // Anchor the x-axis at the start of the viewed period with an empty day so
-  // the status chart spans the same range as the other deployment views; the
-  // chart gap-fills the pre-cutoff days as empty bars, avoiding the axis (and
-  // bar widths) shifting when toggling to the status breakdown.
-  const deploymentCountByStatusChartRows = useMemo(() => {
-    if (
-      deploymentCountByStatus === undefined ||
-      deploymentCountByStatus.length === 0 ||
-      !statusRangeBeforeCutoff
-    ) {
-      return deploymentCountByStatus;
-    }
-    return [
-      {
-        ds: shownBillingPeriod.from,
-        metrics: [
-          { tag: "active", value: 0 },
-          { tag: "paused", value: 0 },
-        ],
-      },
-      ...deploymentCountByStatus,
-    ];
-  }, [
-    deploymentCountByStatus,
-    statusRangeBeforeCutoff,
-    shownBillingPeriod.from,
-  ]);
-
   const { data: deploymentCountByType, error: deploymentCountByTypeError } =
     useUsageTeamDeploymentCountByType(
       team.id,
@@ -782,10 +811,12 @@ function DeploymentCountUsage({
 
   return (
     <TeamUsageSection
+      exportName="Deployments"
       header={
         <>
           <h3 className="py-2">Deployments</h3>
           <GroupBySelector
+            metric="deployments"
             value={viewMode}
             onChange={setViewMode}
             options={DEPLOYMENT_GROUP_BY_OPTIONS}
@@ -808,11 +839,12 @@ function DeploymentCountUsage({
           deploymentCountByTypeError ? (
             <UsageDataError entity="Deployments" />
           ) : deploymentCountByType === undefined ? (
-            <ChartLoading />
+            <UsageChartSkeleton />
           ) : (
             <UsageStackedBarChart
               rows={deploymentCountByType}
               categories={deploymentTypeCategories}
+              legendHeader="Type"
               selectedDate={selectedDate}
               setSelectedDate={setSelectedDate}
               isGauge
@@ -822,7 +854,7 @@ function DeploymentCountUsage({
           deploymentCountDailyByProjectError ? (
             <UsageDataError entity="Deployments" />
           ) : deploymentCountDailyByProject === undefined ? (
-            <ChartLoading />
+            <UsageChartSkeleton />
           ) : (
             <UsageByProjectChart
               rows={deploymentCountDailyByProject}
@@ -836,7 +868,9 @@ function DeploymentCountUsage({
           deploymentCountByStatusError ? (
             <UsageDataError entity="Deployments" />
           ) : deploymentCountByStatus === undefined ? (
-            <ChartLoading />
+            <UsageChartSkeleton
+              withLegend={shownBillingPeriod.to > DEPLOYMENT_STATUS_DATA_START}
+            />
           ) : (
             <div className="flex flex-col gap-2">
               {deploymentCountByStatus.length === 0 &&
@@ -851,8 +885,9 @@ function DeploymentCountUsage({
                 </>
               ) : (
                 <UsageStackedBarChart
-                  rows={deploymentCountByStatusChartRows!}
+                  rows={deploymentCountByStatus}
                   categories={DEPLOYMENT_STATUS_CATEGORIES}
+                  legendHeader="Status"
                   selectedDate={selectedDate}
                   setSelectedDate={setSelectedDate}
                   isGauge
@@ -865,11 +900,12 @@ function DeploymentCountUsage({
         ) : deploymentsByClassError ? (
           <UsageDataError entity="Deployments" />
         ) : deploymentsByClass === undefined ? (
-          <ChartLoading />
+          <UsageChartSkeleton />
         ) : (
           <UsageStackedBarChart
             rows={deploymentsByClass}
             categories={DEPLOYMENT_CLASS_CATEGORIES}
+            legendHeader="Deployment class"
             selectedDate={selectedDate}
             setSelectedDate={setSelectedDate}
             isGauge
@@ -1016,6 +1052,131 @@ function FunctionBreakdownSection({
   );
 }
 
+const getFunctionCalls = (row: DailyFunctionMetrics) => row.callCount;
+const getBusinessCompute = (row: DailyFunctionMetrics) =>
+  row.queryMutationCompute + row.actionComputeUser + row.actionComputeNode;
+const getSelfServeActionCompute = (row: DailyFunctionMetrics) =>
+  row.actionComputeConvex + row.actionComputeNode;
+const getDatabaseIO = (row: DailyFunctionMetrics) => row.databaseIO;
+const getDataEgress = (row: DailyFunctionMetrics) => row.dataEgress;
+const getSearchQueries = (row: DailyFunctionMetrics) => row.searchQueries;
+const getAiGatewayCost = (row: DailyFunctionMetrics) => row.aiGatewayCost;
+
+// Stored Function views fall back to the project breakdown while the flag is off.
+function useFunctionViewMode<T extends string>(
+  metric: UsageMetricKey,
+  storedViewMode: T,
+  setViewMode: (viewMode: T) => void,
+) {
+  const router = useRouter();
+  const { capture } = usePostHog();
+  const { usageFunctionBreakdownInMetrics: functionViewEnabled } =
+    useLaunchDarkly();
+  const viewMode =
+    storedViewMode === "byFunction" && !functionViewEnabled
+      ? ("byProject" as T)
+      : storedViewMode;
+  const projectAction = (actionProjectId: number) => (
+    <ViewFunctionsButton
+      projectId={actionProjectId}
+      onClick={(projectSlug) => {
+        capture("usage_view_functions_clicked", { metric });
+        setViewMode("byFunction" as T);
+        void router.replace(
+          { query: { ...router.query, projectSlug } },
+          undefined,
+          { shallow: true },
+        );
+      }}
+    />
+  );
+  return {
+    viewMode,
+    projectAction: functionViewEnabled ? projectAction : undefined,
+    functionViewEnabled,
+  };
+}
+
+function ViewFunctionsButton({
+  projectId,
+  onClick,
+}: {
+  projectId: number;
+  onClick: (projectSlug: string) => void;
+}) {
+  const { project } = useProjectById(projectId);
+  if (!project) {
+    return null;
+  }
+  // The button's hit area stretches over its whole legend row, so the row
+  // reads as one drill-down target while its cells stay plain text.
+  return (
+    <Button
+      variant="unstyled"
+      aria-label={`View functions in ${project.name}`}
+      className="flex cursor-pointer items-center text-content-tertiary group-hover:text-content-primary after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-border-selected"
+      onClick={() => onClick(project.slug)}
+    >
+      <ChevronRightIcon className="size-4" />
+    </Button>
+  );
+}
+
+function FunctionUsageView({
+  teamId,
+  dateRange,
+  projectId,
+  componentPrefix,
+  getValue,
+  quantityType,
+  entity,
+  metric,
+  selectedDate,
+  setSelectedDate,
+}: {
+  teamId: number;
+  dateRange: DateRange | null;
+  projectId: number | null;
+  componentPrefix: string | null;
+  getValue: (row: DailyFunctionMetrics) => number;
+  quantityType: QuantityType;
+  entity: string;
+  metric: UsageMetricKey;
+  selectedDate: number | null;
+  setSelectedDate: (date: number | null) => void;
+}) {
+  const { capture } = usePostHog();
+  const { data, error } = useFunctionUsagePerDay(
+    teamId,
+    dateRange,
+    projectId,
+    componentPrefix,
+  );
+  if (error) {
+    return <UsageDataError entity={entity} />;
+  }
+  if (data === undefined) {
+    return <UsageChartSkeleton />;
+  }
+  return (
+    <UsageByFunctionChart
+      rows={data}
+      onShowMore={(shownCount, totalCount) =>
+        capture("usage_function_view_show_more_clicked", {
+          metric,
+          shownCount,
+          totalCount,
+        })
+      }
+      getValue={getValue}
+      quantityType={quantityType}
+      showProject={projectId === null}
+      selectedDate={selectedDate}
+      setSelectedDate={setSelectedDate}
+    />
+  );
+}
+
 type DetailSectionProps = {
   team: TeamResponse;
   dateRange: DateRange | null;
@@ -1113,11 +1274,16 @@ export function FunctionCallsUsage({
   projectId,
   componentPrefix,
 }: DetailSectionProps) {
-  const [storedViewMode, setViewMode] = useGlobalLocalStorage<BusinessGroupBy>(
-    "usageViewMode_businessFunctionCalls",
-    "byType",
+  const [storedViewMode, setViewMode] =
+    useGlobalLocalStorage<BusinessFunctionGroupBy>(
+      "usageViewMode_businessFunctionCalls",
+      "byType",
+    );
+  const { viewMode, projectAction, functionViewEnabled } = useFunctionViewMode(
+    "functionCalls",
+    storedViewMode,
+    setViewMode,
   );
-  const viewMode = storedViewMode;
 
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
   const { data: callsByTagByProjectAndClass, error } =
@@ -1145,31 +1311,51 @@ export function FunctionCallsUsage({
 
   return (
     <TeamUsageSection
+      exportName="Function calls"
       header={
         <>
           <h3 className="py-2">Function calls</h3>
           <GroupBySelector
+            metric="functionCalls"
             value={viewMode}
             onChange={setViewMode}
-            options={BUSINESS_GROUP_BY_OPTIONS}
+            options={
+              functionViewEnabled
+                ? BUSINESS_FUNCTION_GROUP_BY_OPTIONS
+                : BUSINESS_GROUP_BY_OPTIONS
+            }
           />
         </>
       }
     >
       <div className="px-4">
-        {error ? (
+        {viewMode === "byFunction" ? (
+          <FunctionUsageView
+            metric="functionCalls"
+            teamId={team.id}
+            dateRange={dateRange}
+            projectId={projectId}
+            componentPrefix={componentPrefix}
+            getValue={getFunctionCalls}
+            quantityType={"unit"}
+            entity={"Function calls"}
+            selectedDate={selectedDate}
+            setSelectedDate={setSelectedDate}
+          />
+        ) : error ? (
           <UsageDataError entity="Function calls" />
         ) : (
           <>
             {viewMode === "byType" ? (
               callsByTag === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : callsByTag === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={callsByTag}
                   categories={TAG_CATEGORIES}
+                  legendHeader="Type"
                   categoryRenames={CATEGORY_RENAMES}
                   selectedDate={selectedDate}
                   setSelectedDate={setSelectedDate}
@@ -1177,9 +1363,10 @@ export function FunctionCallsUsage({
               )
             ) : viewMode === "byProject" ? (
               callsByProject === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : (
                 <UsageByProjectChart
+                  projectAction={projectAction}
                   rows={callsByProject}
                   team={team}
                   selectedDate={selectedDate}
@@ -1187,13 +1374,14 @@ export function FunctionCallsUsage({
                 />
               )
             ) : callsByClass === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : callsByClass === null ? (
               <UsageChartUnavailable />
             ) : (
               <UsageStackedBarChart
                 rows={callsByClass}
                 categories={DEPLOYMENT_CLASS_CATEGORIES}
+                legendHeader="Deployment class"
                 selectedDate={selectedDate}
                 setSelectedDate={setSelectedDate}
               />
@@ -1212,11 +1400,15 @@ function ComputeUsage({
   componentPrefix,
   isBusinessPlan = true,
 }: DetailSectionProps) {
-  const [storedViewMode, setViewMode] = useGlobalLocalStorage<GroupBy>(
+  const [storedViewMode, setViewMode] = useGlobalLocalStorage<FunctionGroupBy>(
     "usageViewMode_businessCompute",
     "byType",
   );
-  const viewMode = storedViewMode;
+  const { viewMode, projectAction, functionViewEnabled } = useFunctionViewMode(
+    "compute",
+    storedViewMode,
+    setViewMode,
+  );
 
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
   const businessResult = useComputePerDayByProject(
@@ -1248,40 +1440,61 @@ function ComputeUsage({
 
   return (
     <TeamUsageSection
+      exportName={title}
       header={
         <>
           <h3 className="py-2">{title}</h3>
           <GroupBySelector
+            metric="compute"
             value={viewMode}
             onChange={setViewMode}
-            options={GROUP_BY_OPTIONS}
+            options={
+              functionViewEnabled ? FUNCTION_GROUP_BY_OPTIONS : GROUP_BY_OPTIONS
+            }
           />
         </>
       }
     >
       <div className="px-4">
-        {error ? (
+        {viewMode === "byFunction" ? (
+          <FunctionUsageView
+            metric="compute"
+            teamId={team.id}
+            dateRange={dateRange}
+            projectId={projectId}
+            componentPrefix={componentPrefix}
+            getValue={
+              isBusinessPlan ? getBusinessCompute : getSelfServeActionCompute
+            }
+            quantityType={"actionCompute"}
+            entity={title}
+            selectedDate={selectedDate}
+            setSelectedDate={setSelectedDate}
+          />
+        ) : error ? (
           <UsageDataError entity={title} />
         ) : (
           <>
             {viewMode === "byType" ? (
               daily === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : daily === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={daily}
                   categories={categories}
+                  legendHeader="Type"
                   quantityType="actionCompute"
                   selectedDate={selectedDate}
                   setSelectedDate={setSelectedDate}
                 />
               )
             ) : computeData === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : (
               <UsageByProjectChart
+                projectAction={projectAction}
                 rows={computeData}
                 team={team}
                 selectedDate={selectedDate}
@@ -1365,6 +1578,7 @@ function DatabaseStorageUsage({
 
   return (
     <TeamUsageSection
+      exportName="Database Storage"
       header={
         <>
           <h3 className="py-2">Database Storage</h3>
@@ -1384,6 +1598,7 @@ function DatabaseStorageUsage({
               }}
             />
             <GroupBySelector
+              metric="databaseStorage"
               value={viewMode}
               onChange={setViewMode}
               options={
@@ -1403,13 +1618,14 @@ function DatabaseStorageUsage({
           <>
             {viewMode === "byType" ? (
               daily === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : daily === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={daily}
                   categories={DATABASE_STORAGE_CATEGORIES}
+                  legendHeader="Type"
                   quantityType="storage"
                   isGauge
                   selectedDate={selectedDate}
@@ -1418,7 +1634,7 @@ function DatabaseStorageUsage({
               )
             ) : viewMode === "byTable" ? (
               databaseStorageByTable === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : databaseStorageByTable === null ? (
                 <UsageChartUnavailable />
               ) : (
@@ -1432,7 +1648,7 @@ function DatabaseStorageUsage({
               )
             ) : viewMode === "byProject" ? (
               dailyByProject === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : (
                 <UsageByProjectChart
                   rows={dailyByProject}
@@ -1444,13 +1660,14 @@ function DatabaseStorageUsage({
                 />
               )
             ) : dailyByClass === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : dailyByClass === null ? (
               <UsageChartUnavailable />
             ) : (
               <UsageStackedBarChart
                 rows={dailyByClass}
                 categories={DEPLOYMENT_CLASS_CATEGORIES}
+                legendHeader="Deployment class"
                 quantityType="storage"
                 isGauge
                 selectedDate={selectedDate}
@@ -1462,7 +1679,7 @@ function DatabaseStorageUsage({
           <>
             {viewMode === "byType" ? (
               documentsCount === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton withLegend={false} />
               ) : documentsCount === null ? (
                 <UsageChartUnavailable />
               ) : (
@@ -1470,7 +1687,7 @@ function DatabaseStorageUsage({
               )
             ) : viewMode === "byTable" ? (
               documentsCountByTable === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : documentsCountByTable === null ? (
                 <UsageChartUnavailable />
               ) : (
@@ -1481,7 +1698,7 @@ function DatabaseStorageUsage({
                 />
               )
             ) : documentsCountByProject === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : (
               <UsageByProjectChart
                 rows={documentsCountByProject}
@@ -1503,11 +1720,16 @@ function DatabaseIOUsage({
   projectId,
   componentPrefix,
 }: DetailSectionProps) {
-  const [storedViewMode, setViewMode] = useGlobalLocalStorage<BusinessGroupBy>(
-    "usageViewMode_businessDatabaseIO",
-    "byType",
+  const [storedViewMode, setViewMode] =
+    useGlobalLocalStorage<BusinessFunctionGroupBy>(
+      "usageViewMode_businessDatabaseIO",
+      "byType",
+    );
+  const { viewMode, projectAction, functionViewEnabled } = useFunctionViewMode(
+    "databaseIO",
+    storedViewMode,
+    setViewMode,
   );
-  const viewMode = storedViewMode;
 
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
   const { data: dataByProjectAndClass, error } =
@@ -1535,31 +1757,51 @@ function DatabaseIOUsage({
 
   return (
     <TeamUsageSection
+      exportName="Database I/O"
       header={
         <>
           <h3 className="py-2">Database I/O</h3>
           <GroupBySelector
+            metric="databaseIO"
             value={viewMode}
             onChange={setViewMode}
-            options={BUSINESS_GROUP_BY_OPTIONS}
+            options={
+              functionViewEnabled
+                ? BUSINESS_FUNCTION_GROUP_BY_OPTIONS
+                : BUSINESS_GROUP_BY_OPTIONS
+            }
           />
         </>
       }
     >
       <div className="px-4">
-        {error ? (
+        {viewMode === "byFunction" ? (
+          <FunctionUsageView
+            metric="databaseIO"
+            teamId={team.id}
+            dateRange={dateRange}
+            projectId={projectId}
+            componentPrefix={componentPrefix}
+            getValue={getDatabaseIO}
+            quantityType={"storage"}
+            entity={"Database I/O"}
+            selectedDate={selectedDate}
+            setSelectedDate={setSelectedDate}
+          />
+        ) : error ? (
           <UsageDataError entity="Database I/O" />
         ) : (
           <>
             {viewMode === "byType" ? (
               daily === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : daily === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={daily}
                   categories={DATABASE_IO_CATEGORIES}
+                  legendHeader="Type"
                   quantityType="storage"
                   selectedDate={selectedDate}
                   setSelectedDate={setSelectedDate}
@@ -1567,9 +1809,10 @@ function DatabaseIOUsage({
               )
             ) : viewMode === "byProject" ? (
               dailyByProject === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : (
                 <UsageByProjectChart
+                  projectAction={projectAction}
                   rows={dailyByProject}
                   team={team}
                   selectedDate={selectedDate}
@@ -1578,13 +1821,14 @@ function DatabaseIOUsage({
                 />
               )
             ) : dailyByClass === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : dailyByClass === null ? (
               <UsageChartUnavailable />
             ) : (
               <UsageStackedBarChart
                 rows={dailyByClass}
                 categories={DEPLOYMENT_CLASS_CATEGORIES}
+                legendHeader="Deployment class"
                 quantityType="storage"
                 selectedDate={selectedDate}
                 setSelectedDate={setSelectedDate}
@@ -1622,10 +1866,12 @@ function SearchStorageUsage({
 
   return (
     <TeamUsageSection
+      exportName="Search Storage"
       header={
         <>
           <h3 className="py-2">Search Storage</h3>
           <GroupBySelector
+            metric="searchStorage"
             value={viewMode}
             onChange={setViewMode}
             options={GROUP_BY_OPTIONS}
@@ -1640,13 +1886,14 @@ function SearchStorageUsage({
           <>
             {viewMode === "byType" ? (
               daily === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : daily === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={daily}
                   categories={SEARCH_STORAGE_CATEGORIES}
+                  legendHeader="Type"
                   quantityType="storage"
                   isGauge
                   selectedDate={selectedDate}
@@ -1654,7 +1901,7 @@ function SearchStorageUsage({
                 />
               )
             ) : data === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : (
               <UsageByProjectChart
                 rows={data}
@@ -1687,12 +1934,15 @@ function FileStorageUsage({
   );
 
   return (
-    <TeamUsageSection header={<h3 className="py-2">File Storage</h3>}>
+    <TeamUsageSection
+      exportName="File Storage"
+      header={<h3 className="py-2">File Storage</h3>}
+    >
       <div className="px-4">
         {error ? (
           <UsageDataError entity="File storage" />
         ) : data === undefined ? (
-          <ChartLoading />
+          <UsageChartSkeleton />
         ) : (
           <UsageByProjectChart
             rows={data}
@@ -1723,12 +1973,15 @@ function AuditLogBandwidthUsage({
   );
 
   return (
-    <TeamUsageSection header={<h3 className="py-2">Audit Log Bandwidth</h3>}>
+    <TeamUsageSection
+      exportName="Audit Log Bandwidth"
+      header={<h3 className="py-2">Audit Log Bandwidth</h3>}
+    >
       <div className="px-4">
         {error ? (
           <UsageDataError entity="Audit log bandwidth" />
         ) : data === undefined ? (
-          <ChartLoading />
+          <UsageChartSkeleton />
         ) : (
           <UsageByProjectChart
             rows={data}
@@ -1763,9 +2016,14 @@ function AiGatewayCostUsage({
   projectId,
   componentPrefix,
 }: DetailSectionProps) {
-  const [viewMode, setViewMode] = useGlobalLocalStorage<AiGatewayGroupBy>(
+  const [storedViewMode, setViewMode] = useGlobalLocalStorage<AiGatewayGroupBy>(
     "usageViewMode_aiGateway",
     "byProject",
+  );
+  const { viewMode, projectAction, functionViewEnabled } = useFunctionViewMode(
+    "aiGateway",
+    storedViewMode,
+    setViewMode,
   );
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
   const { data, error } = useAiGatewayCostPerDayByProject(
@@ -1784,27 +2042,50 @@ function AiGatewayCostUsage({
   return (
     <div data-testid="ai-gateway-usage">
       <TeamUsageSection
+        exportName="AI Gateway"
         header={
           <>
             <h3 className="py-2">AI Gateway</h3>
             <GroupBySelector
+              metric="aiGateway"
               value={viewMode}
               onChange={setViewMode}
-              options={AI_GATEWAY_GROUP_BY_OPTIONS}
+              options={
+                functionViewEnabled
+                  ? AI_GATEWAY_GROUP_BY_OPTIONS
+                  : AI_GATEWAY_GROUP_BY_OPTIONS.filter(
+                      (option) => option.value !== "byFunction",
+                    )
+              }
             />
           </>
         }
       >
         <div className="px-4">
-          {viewMode === "byModel" ? (
+          {viewMode === "byFunction" ? (
+            <FunctionUsageView
+              metric="aiGateway"
+              teamId={team.id}
+              dateRange={dateRange}
+              projectId={projectId}
+              componentPrefix={componentPrefix}
+              getValue={getAiGatewayCost}
+              quantityType="currency"
+              entity="AI gateway spend"
+              selectedDate={selectedDate}
+              setSelectedDate={setSelectedDate}
+            />
+          ) : viewMode === "byModel" ? (
             byModelError ? (
               <UsageDataError entity="AI gateway spend" />
             ) : byModel === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : (
               <UsageStackedBarChart
                 rows={byModel}
                 categories={modelCategories(byModel)}
+                legendHeader="Model"
+                striped
                 quantityType="currency"
                 selectedDate={selectedDate}
                 setSelectedDate={setSelectedDate}
@@ -1813,9 +2094,10 @@ function AiGatewayCostUsage({
           ) : error ? (
             <UsageDataError entity="AI gateway spend" />
           ) : data === undefined ? (
-            <ChartLoading />
+            <UsageChartSkeleton />
           ) : (
             <UsageByProjectChart
+              projectAction={projectAction}
               rows={data}
               team={team}
               selectedDate={selectedDate}
@@ -1835,11 +2117,15 @@ function DataEgressUsage({
   projectId,
   componentPrefix,
 }: DetailSectionProps) {
-  const [storedViewMode, setViewMode] = useGlobalLocalStorage<GroupBy>(
+  const [storedViewMode, setViewMode] = useGlobalLocalStorage<FunctionGroupBy>(
     "usageViewMode_businessDataEgress",
     "byType",
   );
-  const viewMode = storedViewMode;
+  const { viewMode, projectAction, functionViewEnabled } = useFunctionViewMode(
+    "dataEgress",
+    storedViewMode,
+    setViewMode,
+  );
 
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
   const { data, error } = useDataEgressPerDayByProject(
@@ -1857,31 +2143,49 @@ function DataEgressUsage({
 
   return (
     <TeamUsageSection
+      exportName="Data Egress"
       header={
         <>
           <h3 className="py-2">Data Egress</h3>
           <GroupBySelector
+            metric="dataEgress"
             value={viewMode}
             onChange={setViewMode}
-            options={GROUP_BY_OPTIONS}
+            options={
+              functionViewEnabled ? FUNCTION_GROUP_BY_OPTIONS : GROUP_BY_OPTIONS
+            }
           />
         </>
       }
     >
       <div className="px-4">
-        {error ? (
+        {viewMode === "byFunction" ? (
+          <FunctionUsageView
+            metric="dataEgress"
+            teamId={team.id}
+            dateRange={dateRange}
+            projectId={projectId}
+            componentPrefix={componentPrefix}
+            getValue={getDataEgress}
+            quantityType={"storage"}
+            entity={"Data egress"}
+            selectedDate={selectedDate}
+            setSelectedDate={setSelectedDate}
+          />
+        ) : error ? (
           <UsageDataError entity="Data egress" />
         ) : (
           <>
             {viewMode === "byType" ? (
               daily === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : daily === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={daily}
                   categories={categories}
+                  legendHeader="Type"
                   categoryRenames={categoryRenames}
                   quantityType="storage"
                   selectedDate={selectedDate}
@@ -1889,9 +2193,10 @@ function DataEgressUsage({
                 />
               )
             ) : data === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : (
               <UsageByProjectChart
+                projectAction={projectAction}
                 rows={data}
                 team={team}
                 selectedDate={selectedDate}
@@ -1912,11 +2217,15 @@ function SearchQueriesUsage({
   projectId,
   componentPrefix,
 }: DetailSectionProps) {
-  const [storedViewMode, setViewMode] = useGlobalLocalStorage<GroupBy>(
+  const [storedViewMode, setViewMode] = useGlobalLocalStorage<FunctionGroupBy>(
     "usageViewMode_businessSearchQueries",
     "byType",
   );
-  const viewMode = storedViewMode;
+  const { viewMode, projectAction, functionViewEnabled } = useFunctionViewMode(
+    "searchQueries",
+    storedViewMode,
+    setViewMode,
+  );
 
   const [selectedDate, setSelectedDate] = useState<number | null>(null);
   const { data, error } = useSearchQueriesPerDayByProject(
@@ -1933,40 +2242,59 @@ function SearchQueriesUsage({
 
   return (
     <TeamUsageSection
+      exportName="Search Queries"
       header={
         <>
           <h3 className="py-2">Search Queries</h3>
           <GroupBySelector
+            metric="searchQueries"
             value={viewMode}
             onChange={setViewMode}
-            options={GROUP_BY_OPTIONS}
+            options={
+              functionViewEnabled ? FUNCTION_GROUP_BY_OPTIONS : GROUP_BY_OPTIONS
+            }
           />
         </>
       }
     >
       <div className="px-4">
-        {error ? (
+        {viewMode === "byFunction" ? (
+          <FunctionUsageView
+            metric="searchQueries"
+            teamId={team.id}
+            dateRange={dateRange}
+            projectId={projectId}
+            componentPrefix={componentPrefix}
+            getValue={getSearchQueries}
+            quantityType={"textSearch"}
+            entity={"Search queries"}
+            selectedDate={selectedDate}
+            setSelectedDate={setSelectedDate}
+          />
+        ) : error ? (
           <UsageDataError entity="Search queries" />
         ) : (
           <>
             {viewMode === "byType" ? (
               daily === undefined ? (
-                <ChartLoading />
+                <UsageChartSkeleton />
               ) : daily === null ? (
                 <UsageChartUnavailable />
               ) : (
                 <UsageStackedBarChart
                   rows={daily}
                   categories={SEARCH_QUERIES_CATEGORIES}
+                  legendHeader="Type"
                   quantityType="textSearch"
                   selectedDate={selectedDate}
                   setSelectedDate={setSelectedDate}
                 />
               )
             ) : dailyByProject === undefined ? (
-              <ChartLoading />
+              <UsageChartSkeleton />
             ) : (
               <UsageByProjectChart
+                projectAction={projectAction}
                 rows={dailyByProject}
                 quantityType="textSearch"
                 team={team}
@@ -1988,12 +2316,19 @@ function useHasSubscription(teamId?: number): boolean | undefined {
 
 function TeamUsageSection({
   header,
+  exportName,
   children,
   stickyHeader,
 }: React.PropsWithChildren<{
   header: React.ReactNode;
+  /** Prefixes the names of CSV files exported from the section's charts. */
+  exportName?: string;
   stickyHeader?: boolean;
 }>) {
+  const { usageCsvExport } = useLaunchDarkly();
+  const { register, button: exportButton } = useUsageCsvExportButton(
+    exportName ?? "usage",
+  );
   return (
     <section>
       <header
@@ -2003,12 +2338,17 @@ function TeamUsageSection({
             : undefined
         }
       >
-        <div className="flex w-full flex-wrap items-center justify-between gap-4 rounded-t-lg border bg-background-secondary p-4 py-2">
+        {/* The title takes the free space, so the header's controls and the
+            Export CSV button sit together on the right. */}
+        <div className="flex w-full flex-wrap items-center gap-2 rounded-t-lg border bg-background-secondary p-4 py-2 [&>h3]:mr-auto">
           {header}
+          {usageCsvExport && exportButton}
         </div>
       </header>
       <Sheet padding={false} className="rounded-t-none border-t-0 py-4">
-        {children}
+        <UsageCsvExportContext.Provider value={register}>
+          {children}
+        </UsageCsvExportContext.Provider>
       </Sheet>
     </section>
   );

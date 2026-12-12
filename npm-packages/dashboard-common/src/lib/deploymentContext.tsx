@@ -31,7 +31,7 @@ export type FeedbackContext = {
   /** Heading of the sheet. */
   title: string;
   /** One line under the heading, saying what we're asking about. */
-  prompt: string;
+  prompt?: string;
   /** Label and placeholder of the message field. */
   question: string;
 };
@@ -50,6 +50,10 @@ export type UnitPrice = {
   // Whether a discount currently applies to this metric's price.
   hasDiscount: boolean;
 };
+
+export type CloudImportSource =
+  | { sourceCloudBackupId: number }
+  | { sourceDeploymentName: string; sourceRequestedTime: number };
 
 export type DeploymentInfo = (
   | {
@@ -330,7 +334,7 @@ export type DeploymentInfo = (
       workosTeamId: string;
     }>;
   };
-  CloudImport(props: { sourceCloudBackupId: number }): JSX.Element;
+  CloudImport(props: CloudImportSource): JSX.Element;
   TeamMemberLink(props: {
     memberId?: number | null;
     name: string;
@@ -357,11 +361,7 @@ export type DeploymentInfo = (
   workosIntegrationEnabled: boolean;
   /** Shows schema validation and index backfill progress on the health page. */
   healthDeployProgressEnabled: boolean;
-  s3ExportIntegrationEnabled: boolean;
   connectionStateCheckIntervalMs: number;
-  /** Whether the Fivetran integration card reports the progress of active
-   *  data syncs. */
-  showFivetranSyncProgress: boolean;
   /** Renders the functions sidebar as a virtualized tree. */
   virtualizedFunctionsSidebarEnabled: boolean;
   /** Lets environment variables be created as secrets or turned into one. */

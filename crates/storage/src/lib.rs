@@ -50,7 +50,10 @@ use common::{
     },
 };
 use futures::{
-    future::BoxFuture,
+    future::{
+        self,
+        BoxFuture,
+    },
     io::{
         Error as IoError,
         ErrorKind as IoErrorKind,
@@ -203,6 +206,21 @@ pub trait Storage: Send + Sync + Debug {
     ) -> anyhow::Result<ObjectKey>;
     /// Delete the given object.
     async fn delete_object(&self, key: &ObjectKey) -> anyhow::Result<()>;
+
+    /// Delete the given objects, returning each key that failed to delete
+    /// with its error. Deleting a missing key succeeds. An `Err` means a whole
+    /// request failed, and some of the objects may still be deleted.
+    async fn delete_objects(
+        &self,
+        keys: Vec<ObjectKey>,
+    ) -> anyhow::Result<Vec<(ObjectKey, anyhow::Error)>> {
+        let results = future::join_all(keys.iter().map(|key| self.delete_object(key))).await;
+        Ok(keys
+            .into_iter()
+            .zip(results)
+            .filter_map(|(key, result)| result.err().map(|e| (key, e)))
+            .collect())
+    }
 
     /// Upload `bytes` to `key`, overwriting any object already at that key.
     ///
@@ -1086,17 +1104,23 @@ impl<RT: Runtime> Storage for LocalDirStorage<RT> {
         &self,
         key: &FullyQualifiedObjectKey,
     ) -> anyhow::Result<Option<ObjectAttributes>> {
-        let path = Path::new(key.as_str());
-        let mut buf = vec![];
-        let result = File::open(path);
-        if result.is_err() {
-            return Ok(None);
+        // A key's path can be a directory of other objects or lie under an
+        // object's file. Either way the key is missing.
+        match fs::metadata(key.as_str()) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(ObjectAttributes {
+                size: metadata.len(),
+            })),
+            Ok(_) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            },
+            Err(e) => Err(e.into()),
         }
-        let mut file = result.unwrap();
-        file.read_to_end(&mut buf)?;
-        Ok(Some(ObjectAttributes {
-            size: buf.len() as u64,
-        }))
     }
 
     fn storage_type_proto(&self) -> pb::searchlight::StorageType {

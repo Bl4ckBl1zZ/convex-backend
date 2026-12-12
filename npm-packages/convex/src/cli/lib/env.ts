@@ -8,7 +8,7 @@ import {
   logOutput,
 } from "../../bundler/log.js";
 import { runSystemQuery } from "./run.js";
-import { deploymentFetch, logAndHandleFetchError } from "./utils/utils.js";
+import { typedDeploymentClient } from "./utils/utils.js";
 import { readFromStdin } from "./utils/stdin.js";
 import { promptSecret } from "./utils/prompts.js";
 import { detectAiAgent } from "./utils/aiAgent.js";
@@ -35,12 +35,67 @@ function formatList(items: string[]): string {
 export type EnvVarChange = {
   name: string;
   value: string | null; // null = delete
+  // Omitted: a secret or config variable stays one, and the deployment
+  // decides for a new variable or one that is neither yet.
+  secret?: boolean;
 };
 
 export type EnvVar = {
   name: string;
+  // SECRET_ENV_VAR_PLACEHOLDER when `secret` is set: secrets can't be read
+  // back.
   value: string;
+  // Null while it is undecided whether the variable is a secret. Absent on
+  // deployments that predate secrets.
+  secret?: boolean | null;
 };
+
+// What deployments serve in place of a secret's value.
+export const SECRET_ENV_VAR_PLACEHOLDER = "[Secret omitted]";
+
+// A secret as `env list` and the dashboard's "Copy All" write it: a comment,
+// so that the output is a valid .env file that holds no fake value.
+const COMMENTED_SECRET =
+  /^[ \t]*#[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*\[Secret omitted\][ \t]*$/gm;
+
+// dotenv's line pattern (lib/main.js in dotenv 16), to find where each value
+// lies in the text: `dotenv.parse` doesn't report it.
+const DOTENV_LINE =
+  /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
+
+// The names of the secrets that .env text holds as comments. A line inside a
+// quoted multiline value is part of that value, even when it reads like a
+// commented secret.
+function commentedSecretNames(content: string): string[] {
+  const lines = content.replace(/\r\n?/gm, "\n");
+  const valueSpans = Array.from(lines.matchAll(DOTENV_LINE), (match) => {
+    // The value group starts right after the first "=" or ":", since neither
+    // can appear in a key or before it.
+    const start = match.index! + match[0].search(/[=:]/) + 1;
+    return { start, end: start + (match[2]?.length ?? 0) };
+  });
+  return Array.from(lines.matchAll(COMMENTED_SECRET))
+    .filter(
+      (match) =>
+        !valueSpans.some(
+          ({ start, end }) => start <= match.index! && match.index! < end,
+        ),
+    )
+    .map((match) => match[1]);
+}
+
+function warnAboutSkippedPlaceholders(skipped: Set<string>) {
+  if (skipped.size === 0) {
+    return;
+  }
+  const names = [...skipped];
+  const one = names.length === 1;
+  logMessage(
+    `${chalkStderr.yellow("⚠")} Skipped ${one ? "1 secret" : `${names.length} secrets`}, because the input has \`${SECRET_ENV_VAR_PLACEHOLDER}\` in place of ${one ? "its value" : "their values"}:\n` +
+      names.map((name) => `    ${chalkStderr.bold(name)}`).join("\n") +
+      `\n  To set ${one ? "it" : "them"}, run \`npx convex env set NAME\`.`,
+  );
+}
 
 export interface EnvVarBackend {
   get(name: string): Promise<EnvVar | null>;
@@ -76,15 +131,10 @@ export function deploymentEnvBackend(
       })) as EnvVar[];
     },
     async update(changes) {
-      const fetch = deploymentFetch(ctx, deployment);
-      try {
-        await fetch("/api/update_environment_variables", {
-          body: JSON.stringify({ changes }),
-          method: "POST",
-        });
-      } catch (e) {
-        return await logAndHandleFetchError(ctx, e);
-      }
+      await typedDeploymentClient(ctx, deployment).POST(
+        "/update_environment_variables",
+        { body: { changes } },
+      );
     },
     notice: deployment.deploymentNotice ?? "",
   };
@@ -98,10 +148,11 @@ export async function envSet(
   options?: {
     fromFile?: string;
     force?: boolean;
+    // From `--type` or `--secret`. Undefined when neither is passed.
     secret?: boolean;
   },
 ) {
-  const { fromFile, force = false } = options ?? {};
+  const { fromFile, force = false, secret } = options ?? {};
   if (originalName) {
     let name = originalName,
       value: string;
@@ -117,17 +168,10 @@ export async function envSet(
         message: `Enter value for ${name}:`,
       });
     }
-    await backend.update([{ name, value }]);
-    if (options?.secret) {
-      const formatted = /\s/.test(value) ? `"${value}"` : value;
-      logFinishedStep(
-        `Successfully set ${chalkStderr.bold(name)} to ${chalkStderr.bold(formatted)}${backend.notice}`,
-      );
-    } else {
-      logFinishedStep(
-        `Successfully set ${chalkStderr.bold(name)}${backend.notice}`,
-      );
-    }
+    await backend.update([{ name, value, ...secretField(secret) }]);
+    logFinishedStep(
+      `Successfully set ${chalkStderr.bold(name)}${backend.notice}`,
+    );
     return true;
   }
   let content: string, source: string;
@@ -144,8 +188,13 @@ export async function envSet(
     content,
     source,
     force,
+    secret,
   });
   return true;
+}
+
+function secretField(secret: boolean | undefined): { secret?: boolean } {
+  return secret === undefined ? {} : { secret };
 }
 
 export async function envGet(
@@ -187,9 +236,15 @@ export async function envList(
   const agent =
     options?.namesOnly || options?.includeValues ? null : await detectAiAgent();
   const namesOnly = options?.namesOnly || agent !== null;
-  for (const { name, value } of envs) {
+  for (const { name, value, secret } of envs) {
     if (namesOnly) {
       logOutput(name);
+      continue;
+    }
+    if (secret) {
+      // Matched by COMMENTED_SECRET when this output is fed back to
+      // `env set`.
+      logOutput(`# ${name}=${SECRET_ENV_VAR_PLACEHOLDER}`);
       continue;
     }
     const { formatted, warning } = formatEnvValueForDotfile(value);
@@ -238,9 +293,10 @@ async function envSetFromContent(
     content: string;
     source: string;
     force: boolean;
+    secret: boolean | undefined;
   },
 ) {
-  const { content, source, force } = options;
+  const { content, source, force, secret } = options;
   const parsedEnv = dotenv.parse(content);
 
   // Filter out CLI-managed environment variables
@@ -257,9 +313,15 @@ async function envSetFromContent(
     ...EXPECTED_CONVEX_URL_NAMES,
     ...EXPECTED_SITE_URL_NAMES,
   ]);
+  // Secrets exported without their value, commented out or not. Setting the
+  // placeholder from a file is almost always a copy mistake; `env set NAME
+  // VALUE` still sets it for anyone who means it.
+  const skippedPlaceholders = new Set(commentedSecretNames(content));
   for (const [name, value] of envVars) {
     if (managedVars.has(name)) {
       filteredVars.push(name);
+    } else if (value === SECRET_ENV_VAR_PLACEHOLDER) {
+      skippedPlaceholders.add(name);
     } else {
       envVarsToSet.push([name, value]);
     }
@@ -274,9 +336,10 @@ async function envSetFromContent(
   }
 
   if (envVarsToSet.length === 0) {
-    if (envVars.length === 0) {
+    if (envVars.length === 0 && skippedPlaceholders.size === 0) {
       logMessage(`No environment variables found in ${source}.`);
     }
+    warnAboutSkippedPlaceholders(skippedPlaceholders);
     return;
   }
 
@@ -319,36 +382,23 @@ async function envSetFromContent(
     });
   }
 
-  // Build the changes: only new vars when not replacing, new + updated when replacing
-  const varsToUpdate = force ? [...newVars, ...updatedVars] : newVars;
-  const changes: EnvVarChange[] = varsToUpdate.map(([name, value]) => ({
+  // Variables whose value is unchanged are sent too, so that `--type` applies
+  // to them.
+  const changes: EnvVarChange[] = envVarsToSet.map(([name, value]) => ({
     name,
     value,
+    ...secretField(secret),
   }));
-
-  if (changes.length > 0) {
-    await backend.update(changes);
-  }
-
-  const newCount = newVars.length;
-  const updatedCount = updatedVars.length;
-  const unchangedCount = unchangedVars.length;
+  await backend.update(changes);
 
   const parts = [];
-  if (newCount > 0) parts.push(`${newCount} new`);
-  if (updatedCount > 0) parts.push(`${updatedCount} updated`);
-  if (unchangedCount > 0) parts.push(`${unchangedCount} unchanged`);
-
-  const totalProcessed = newCount + updatedCount + unchangedCount;
-  if (changes.length === 0) {
-    logMessage(
-      `All ${totalProcessed} environment variable${totalProcessed === 1 ? "" : "s"} from ${chalkStderr.bold(source)} already set${backend.notice}`,
-    );
-  } else {
-    logFinishedStep(
-      `Successfully set ${changes.length} environment variable${changes.length === 1 ? "" : "s"} from ${chalkStderr.bold(source)} (${parts.join(", ")})${backend.notice}`,
-    );
-  }
+  if (newVars.length > 0) parts.push(`${newVars.length} new`);
+  if (updatedVars.length > 0) parts.push(`${updatedVars.length} updated`);
+  if (unchangedVars.length > 0) parts.push(`${unchangedVars.length} unchanged`);
+  logFinishedStep(
+    `Successfully set ${changes.length} environment variable${changes.length === 1 ? "" : "s"} from ${chalkStderr.bold(source)} (${parts.join(", ")})${backend.notice}`,
+  );
+  warnAboutSkippedPlaceholders(skippedPlaceholders);
 }
 
 async function allowEqualsSyntax(

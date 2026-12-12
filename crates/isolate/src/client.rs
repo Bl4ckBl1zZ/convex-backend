@@ -71,10 +71,10 @@ use common::{
         UnixTimestamp,
     },
     schemas::DatabaseSchema,
-    static_span,
     types::{
         DeploymentMetadata,
         ModuleEnvironment,
+        UdfRuntime,
         UdfType,
     },
     utils::ensure_utc,
@@ -259,6 +259,7 @@ pub struct EnvironmentData<RT: Runtime> {
     pub file_storage: TransactionalFileStorage<RT>,
     pub module_loader: Arc<dyn ModuleCache<RT>>,
     pub deployment: DeploymentMetadata,
+    pub udf_runtime: Option<UdfRuntime>,
 }
 
 pub struct Request<RT: Runtime> {
@@ -461,8 +462,6 @@ pub fn initialize_v8() {
     ensure_utc().expect("Failed to setup timezone");
     static V8_INIT: Once = Once::new();
     V8_INIT.call_once(|| {
-        let _s = static_span!("initialize_v8");
-
         // `icudtl` is ICU 77 data with current IANA tzdata, 16-byte aligned as
         // V8 requires. Its major/minor version must match V8's ICU major.
         assert!(v8::icu::set_common_data_77(icudtl::ICU_DATA).is_ok());

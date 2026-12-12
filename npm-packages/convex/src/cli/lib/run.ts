@@ -12,6 +12,7 @@ import { Value, convexToJson, jsonToConvex } from "../../values/value.js";
 import { Context, OneoffCtx } from "../../bundler/context.js";
 import { logFinishedStep, logMessage, logOutput } from "../../bundler/log.js";
 import {
+  convexErrorMessage,
   permissionDeniedErrorMessage,
   waitForever,
   waitUntilCalled,
@@ -20,6 +21,7 @@ import JSON5 from "json5";
 import path from "path";
 import { readProjectConfig } from "./config.js";
 import { watchAndPush } from "./dev.js";
+import { fetchApiSpec } from "./apiSpec.js";
 import { Logger, DefaultLogger } from "../../browser/logging.js";
 
 export async function runFunctionAndLog(
@@ -73,12 +75,10 @@ export async function runFunctionAndLog(
     }
 
     if (errorMessage.includes("Could not find function")) {
-      const functions = (await runSystemQuery(ctx, {
+      const functions = (await fetchApiSpec(ctx, {
         deploymentUrl: args.deploymentUrl,
         adminKey: args.adminKey,
-        functionName: "_system/cli/modules:apiSpec",
         componentPath: args.componentPath,
-        args: {},
       })) as (
         | {
             functionType: "Query" | "Mutation" | "Action";
@@ -352,6 +352,18 @@ export async function runSystemQuery(
       printedMessage: chalkStderr.red(permissionError),
     });
   }
+  // A system function throws a `ConvexError` for a failure the user should
+  // see, such as reading a secret. Only its message is printed: the stack
+  // trace would show the system function's internals. Exiting through
+  // `ctx.crash` also keeps it out of Sentry, which any other error reaches.
+  const message = convexErrorMessage(outcome.error);
+  if (message !== null) {
+    return await ctx.crash({
+      exitCode: 1,
+      errorType: "fatal",
+      printedMessage: chalkStderr.red(message),
+    });
+  }
   // eslint-disable-next-line no-restricted-syntax
   throw outcome.error;
 }
@@ -449,22 +461,21 @@ export async function subscribe(
             args.callbacks.onError(err as Error);
             return;
           }
-          // A failed query (e.g. a permission error) throws here. Surface
-          // permission errors cleanly instead of an uncaught stack trace, and
-          // let any other error propagate as before.
-          const permissionError = permissionDeniedErrorMessage(
-            (err as Error).toString(),
-          );
-          if (permissionError !== null) {
-            void ctx.crash({
-              exitCode: 1,
-              errorType: "fatal",
-              printedMessage: chalkStderr.red(permissionError),
-            });
-            return;
-          }
-          // eslint-disable-next-line no-restricted-syntax
-          throw err;
+          // A failed query throws here, inside the WebSocket callback, where
+          // an error that propagates is printed as an uncaught stack trace.
+          // The full error is printed, as `runFunctionAndLog` does, since it
+          // includes the stack trace of the user's function.
+          const errorMessage = (err as Error).toString().trim();
+          const permissionError = permissionDeniedErrorMessage(errorMessage);
+          void ctx.crash({
+            exitCode: 1,
+            errorType: "fatal",
+            printedMessage:
+              permissionError !== null
+                ? chalkStderr.red(permissionError)
+                : `Failed to run query "${args.parsedFunctionName}":\n${chalkStderr.red(errorMessage)}`,
+          });
+          return;
         }
         args.callbacks?.onChange?.(result);
       }

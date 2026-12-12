@@ -9,8 +9,10 @@ import {
 
 import {
   ClipboardCopyIcon,
+  InfoCircledIcon,
   EyeNoneIcon,
   EyeOpenIcon,
+  GearIcon,
   LockClosedIcon,
   MinusCircledIcon,
   Pencil2Icon,
@@ -33,16 +35,28 @@ import { Button } from "@ui/Button";
 import { copyTextToClipboard, toast } from "@common/lib/utils";
 import { TextInput } from "@ui/TextInput";
 import { Tooltip } from "@ui/Tooltip";
+import { SegmentedControl } from "@ui/SegmentedControl";
 import { cn } from "@ui/cn";
 import cloneDeep from "lodash/cloneDeep";
+import { detectKind } from "@common/features/settings/lib/detectKind";
 import { formatEnvValueForDotfile } from "./formatEnvValueForDotfile";
 
-// Copied in place of a secret's value, which the dashboard never receives.
+// Stands for a secret's value in .env text, as in `npx convex env list`.
 const SECRET_ENV_VAR_PLACEHOLDER = "[Secret omitted]";
 
 export const ENVIRONMENT_VARIABLES_ROW_CLASSES =
   "grid grid-cols-[minmax(0,1fr)_6.5rem] gap-x-4 gap-y-2 py-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_6.5rem]";
-export const ENVIRONMENT_VARIABLE_NAME_COLUMN = "col-span-2 md:col-span-1";
+export const ENVIRONMENT_VARIABLE_NAME_COLUMN = "col-span-full md:col-span-1";
+// With secrets, a Type column sits between Value and the actions. Each row is
+// its own grid, so the column has a fixed width to stay aligned across rows.
+const ENVIRONMENT_VARIABLES_ROW_WITH_TYPE_CLASSES =
+  "grid grid-cols-[minmax(0,1fr)_4.75rem_6.5rem] gap-x-4 gap-y-2 py-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_4.75rem_6.5rem]";
+
+function rowClasses(supportsSecrets: boolean) {
+  return supportsSecrets
+    ? ENVIRONMENT_VARIABLES_ROW_WITH_TYPE_CLASSES
+    : ENVIRONMENT_VARIABLES_ROW_CLASSES;
+}
 
 const ERROR_ENV_VAR_NOT_UNIQUE = "Environment variable name is not unique";
 
@@ -50,11 +64,15 @@ export type BaseEnvironmentVariable = {
   name: string;
   // Empty for a saved secret: the dashboard never receives its value.
   value: string;
-  // true for a secret, whose value can be replaced but not read.
+  // true: secret (write-only). false: config, chosen explicitly.
+  // undefined: saved before types existed. Shown as "—", and its value
+  // masked until revealed. Saving a variable takes a choice.
   secret?: boolean;
 };
 
 const ERROR_SECRET_NEEDS_NEW_VALUE = "Enter a new value for this secret.";
+const WARNING_CONFIG_LOOKS_LIKE_SECRET =
+  "This looks like a credential. Config values are visible to everyone with access to this deployment.";
 
 // Formik keeps touched state by index, so removing edits must remove their
 // touched entries too, or the next edits inherit them.
@@ -74,6 +92,8 @@ function keepTouchedEdits<T extends BaseEnvironmentVariable>(
 
 const SECRET_NAME_FIXED_TIP =
   "A secret can’t be renamed. To rename it, add it again under the new name and delete this one.";
+
+const ERROR_KIND_UNDECIDED = "Choose Config or Secret.";
 
 type FormState<T extends BaseEnvironmentVariable> = {
   editedVars: {
@@ -110,6 +130,7 @@ export function EnvironmentVariables<T extends BaseEnvironmentVariable>({
   validateNameUniqueness = defaultValidateNameUniqueness,
   initEnvVar,
   envVarKey,
+  supportsSecrets,
 }: {
   renderSaveButton?: RenderSaveButton;
   environmentVariables: Array<T> | undefined;
@@ -159,6 +180,8 @@ export function EnvironmentVariables<T extends BaseEnvironmentVariable>({
   initEnvVar: (envVar: { name: string; value: string }) => T;
   /** Key used to uniquely identify a saved row */
   envVarKey?: (envVar: T) => string;
+  /** Offers the Config / Secret choice and hides the values of secrets. */
+  supportsSecrets: boolean;
 }) {
   const initialValues: FormState<T> = {
     editedVars: [],
@@ -266,13 +289,26 @@ export function EnvironmentVariables<T extends BaseEnvironmentVariable>({
 
         // An existing secret set to "" most likely means the new value was
         // forgotten. Setting a secret to "" on purpose is still possible
-        // from the CLI.
+        // from the CLI. A secret switched to config may be set to "", like
+        // any config.
         values.editedVars.forEach(({ oldEnvVar, newEnvVar }, index) => {
-          if (oldEnvVar.secret && newEnvVar.value === "") {
+          if (
+            oldEnvVar.secret &&
+            newEnvVar.secret !== false &&
+            newEnvVar.value === ""
+          ) {
             errors[`editedVars[${index}].newEnvVar.value`] =
               ERROR_SECRET_NEEDS_NEW_VALUE;
           }
         });
+
+        if (supportsSecrets) {
+          variablesToValidate.forEach(({ value, key }) => {
+            if (value.secret === undefined) {
+              errors[`${key}.secret`] = ERROR_KIND_UNDECIDED;
+            }
+          });
+        }
 
         return errors;
       }}
@@ -290,6 +326,7 @@ export function EnvironmentVariables<T extends BaseEnvironmentVariable>({
         renderSaveButton={renderSaveButton}
         initEnvVar={initEnvVar}
         envVarKey={envVarKey}
+        supportsSecrets={supportsSecrets}
       />
     </Formik>
   );
@@ -308,6 +345,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
   renderSaveButton,
   initEnvVar,
   envVarKey,
+  supportsSecrets,
 }: {
   renderSaveButton?: RenderSaveButton;
   environmentVariables: Array<T> | undefined;
@@ -321,6 +359,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
   renderEditExtra?: (props: { formKey: string; envVar: T }) => React.ReactNode;
   initEnvVar: (envVar: { name: string; value: string }) => T;
   envVarKey: ((envVar: T) => string) | undefined;
+  supportsSecrets: boolean;
 }) {
   const formState = useFormikContext<FormState<T>>();
 
@@ -369,7 +408,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
   return (
     <Form className="flex flex-col [--env-var-contents-height:2.125rem]">
       {environmentVariables === undefined ? (
-        <EnvironmentVariablesSkeleton />
+        <EnvironmentVariablesSkeleton supportsSecrets={supportsSecrets} />
       ) : (
         <>
           <div className="divide-y divide-border-transparent">
@@ -377,7 +416,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
               formState.values.newVars.length > 0) && (
               <div
                 className={classNames(
-                  ENVIRONMENT_VARIABLES_ROW_CLASSES,
+                  rowClasses(supportsSecrets),
                   "hidden md:grid mb-0.5",
                 )}
               >
@@ -389,6 +428,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
                 <div className="flex flex-col gap-1">
                   <span className="text-sm text-content-secondary">Value</span>
                 </div>
+                {supportsSecrets && <EnvVarTypeHeader />}
               </div>
             )}
             {environmentVariables?.map((value) => (
@@ -401,6 +441,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
                 disabledTipForDelete={disabledTipForDelete}
                 renderDisplayExtra={renderDisplayExtra}
                 renderEditExtra={renderEditExtra}
+                supportsSecrets={supportsSecrets}
               />
             ))}
           </div>
@@ -412,6 +453,7 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
             renderEditExtra={renderEditExtra}
             renderSaveButton={renderSaveButton}
             initEnvVar={initEnvVar}
+            supportsSecrets={supportsSecrets}
           />
         </>
       )}
@@ -419,20 +461,25 @@ function EnvironmentVariablesForm<T extends BaseEnvironmentVariable>({
   );
 }
 
-function EnvironmentVariablesSkeleton() {
+function EnvironmentVariablesSkeleton({
+  supportsSecrets,
+}: {
+  supportsSecrets: boolean;
+}) {
   return (
     <div className="divide-y divide-border-transparent">
       <div
         className={classNames(
-          ENVIRONMENT_VARIABLES_ROW_CLASSES,
+          rowClasses(supportsSecrets),
           "hidden md:grid mb-0.5",
         )}
       >
         <span className="text-sm text-content-secondary">Name</span>
         <span className="text-sm text-content-secondary">Value</span>
+        {supportsSecrets && <EnvVarTypeHeader />}
       </div>
       {["w-40", "w-56", "w-32"].map((nameWidth) => (
-        <div key={nameWidth} className={ENVIRONMENT_VARIABLES_ROW_CLASSES}>
+        <div key={nameWidth} className={rowClasses(supportsSecrets)}>
           <div
             className={`flex h-(--env-var-contents-height) items-center ${ENVIRONMENT_VARIABLE_NAME_COLUMN}`}
           >
@@ -447,6 +494,14 @@ function EnvironmentVariablesSkeleton() {
               className="h-4 w-36 max-w-full bg-neutral-1 dark:bg-neutral-9"
             />
           </div>
+          {supportsSecrets && (
+            <div className="flex h-(--env-var-contents-height) items-center">
+              <Loading
+                fullHeight={false}
+                className="h-4 w-14 max-w-full bg-neutral-1 dark:bg-neutral-9"
+              />
+            </div>
+          )}
           <div className="flex h-(--env-var-contents-height) items-center justify-end">
             <Loading
               fullHeight={false}
@@ -488,15 +543,28 @@ export function defaultValidateNameUniqueness<
 // Adapted from https://github.com/motdotla/dotenv/blob/cf4c56957974efb7238ecaba6f16e0afa895c194/lib/main.js#L12
 const LINE =
   /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
-function _parseEnvVars(input: string): Record<string, string> {
-  const obj: Record<string, string> = {};
+type ParsedEnvVar = {
+  name: string;
+  value: string;
+  // Where the variable's match starts in the text.
+  index: number;
+  // Where its value, quotes included, starts and ends in the text. A quoted
+  // value can span lines.
+  valueStart: number;
+  valueEnd: number;
+};
 
-  // Convert line breaks to same format
-  const lines = input.replace(/\r\n?/gm, "\n");
+// Each variable of .env text whose line breaks are "\n".
+function _parseEnvVars(lines: string): Array<ParsedEnvVar> {
+  const variables: Array<ParsedEnvVar> = [];
 
   let match = LINE.exec(lines);
   while (match !== null) {
     const key = match[1];
+    // The value group starts right after the first "=" or ":", since neither
+    // can appear in a key or before it.
+    const valueStart = match.index + match[0].search(/[=:]/) + 1;
+    const valueEnd = valueStart + (match[2]?.length ?? 0);
 
     // Default undefined or null to empty string
     let value = match[2] || "";
@@ -516,26 +584,63 @@ function _parseEnvVars(input: string): Record<string, string> {
       value = value.replace(/\\r/g, "\r");
     }
 
-    // Add to object
-    obj[key] = value;
+    variables.push({
+      name: key,
+      value,
+      index: match.index,
+      valueStart,
+      valueEnd,
+    });
     match = LINE.exec(lines);
   }
 
-  return obj;
+  return variables;
 }
 
+// A secret as "Copy All" and `npx convex env list` write it: a comment, so
+// that the text is a valid .env file that holds no fake value.
+const COMMENTED_SECRET =
+  /^[ \t]*#[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*\[Secret omitted\][ \t]*$/gm;
+
+/**
+ * Parses pasted .env text. A secret exported without its value, as a comment,
+ * becomes a secret with an empty value for the person to fill in.
+ */
 export function parseEnvVars(
   input: string,
 ): Array<BaseEnvironmentVariable> | null {
-  const parsedEnvVars = _parseEnvVars(input);
-  // Ignore if the pasted string does not match an environment variable string
-  if (Object.keys(parsedEnvVars).length === 0) {
+  const lines = input.replace(/\r\n?/gm, "\n");
+  const parsed = _parseEnvVars(lines);
+  // A line inside a quoted multiline value is part of that value, even when
+  // it reads like a commented secret.
+  const secrets = [...lines.matchAll(COMMENTED_SECRET)]
+    .filter(
+      (match) =>
+        !parsed.some(
+          ({ valueStart, valueEnd }) =>
+            valueStart <= match.index && match.index < valueEnd,
+        ),
+    )
+    .map((match) => ({
+      name: match[1],
+      value: "",
+      secret: true,
+      index: match.index,
+    }));
+  const variables = [
+    ...parsed.map(({ name, value, index }) => ({ name, value, index })),
+    ...secrets,
+  ].sort((a, b) => a.index - b.index);
+  if (variables.length === 0) {
     return null;
   }
-  return Object.entries(parsedEnvVars).map(([name, value]) => ({
-    name,
-    value,
-  }));
+  // A name set more than once keeps the place of its first line and the
+  // value of its last, as in a .env file.
+  const byName = new Map<string, BaseEnvironmentVariable>();
+  for (const { index: _, ...variable } of variables) {
+    byName.set(variable.name, variable);
+  }
+  return [...byName.values()];
 }
 
 function DisplayEnvVar<T extends BaseEnvironmentVariable>({
@@ -547,6 +652,7 @@ function DisplayEnvVar<T extends BaseEnvironmentVariable>({
   disabledTipForEdit,
   disabledTipForDelete,
   renderDisplayExtra,
+  supportsSecrets,
 }: {
   environmentVariable: T;
   onEdit: () => void;
@@ -556,23 +662,32 @@ function DisplayEnvVar<T extends BaseEnvironmentVariable>({
   disabledTipForEdit?: React.ReactNode;
   disabledTipForDelete?: React.ReactNode;
   renderDisplayExtra?: (props: { envVar: T }) => React.ReactNode;
+  supportsSecrets: boolean;
 }) {
   const formState = useFormikContext<FormState<T>>();
   const [showValue, setShowValue] = useState(false);
   const isSecret = environmentVariable.secret === true;
 
   return (
-    <div className={ENVIRONMENT_VARIABLES_ROW_CLASSES}>
+    <div className={rowClasses(supportsSecrets)}>
       <div className={ENVIRONMENT_VARIABLE_NAME_COLUMN}>
         <EnvironmentVariableName
           environmentVariable={environmentVariable}
           renderDisplayExtra={renderDisplayExtra}
         />
       </div>
-      {isSecret ? (
+      {isSecret && supportsSecrets ? (
+        <SecretValueDisplay />
+      ) : isSecret ? (
         <div className="flex min-h-(--env-var-contents-height) items-center gap-1.5 text-xs text-content-secondary">
           <LockClosedIcon className="size-3.5" />
           Secret
+        </div>
+      ) : environmentVariable.secret === false ? (
+        <div className="flex min-h-(--env-var-contents-height) min-w-0 items-center font-mono">
+          <pre className="min-w-0 text-xs break-all whitespace-pre-wrap text-content-primary">
+            {environmentVariable.value}
+          </pre>
         </div>
       ) : (
         <div className="flex min-h-(--env-var-contents-height) min-w-0 items-center gap-1 font-mono">
@@ -602,6 +717,9 @@ function DisplayEnvVar<T extends BaseEnvironmentVariable>({
             )}
           </div>
         </div>
+      )}
+      {supportsSecrets && (
+        <EnvVarTypeDisplay secret={environmentVariable.secret} />
       )}
       <div className="flex h-(--env-var-contents-height) justify-between gap-2">
         <Button
@@ -680,15 +798,17 @@ function DeletedEnvVar<T extends BaseEnvironmentVariable>({
   environmentVariable,
   onCancelDelete,
   renderDisplayExtra,
+  supportsSecrets,
 }: {
   environmentVariable: T;
   onCancelDelete: () => void;
   renderDisplayExtra?: (props: { envVar: T }) => React.ReactNode;
+  supportsSecrets: boolean;
 }) {
   const formState = useFormikContext<FormState<T>>();
 
   return (
-    <div className={ENVIRONMENT_VARIABLES_ROW_CLASSES}>
+    <div className={rowClasses(supportsSecrets)}>
       <div
         className={`flex flex-col gap-1 ${ENVIRONMENT_VARIABLE_NAME_COLUMN}`}
       >
@@ -697,7 +817,12 @@ function DeletedEnvVar<T extends BaseEnvironmentVariable>({
           renderDisplayExtra={renderDisplayExtra}
         />
       </div>
-      <div className="flex h-(--env-var-contents-height) items-center justify-center gap-1 rounded-md border bg-background-error text-content-error">
+      <div
+        className={classNames(
+          "flex h-(--env-var-contents-height) items-center justify-center gap-1 rounded-md border bg-background-error text-content-error",
+          supportsSecrets && "col-span-2",
+        )}
+      >
         <MinusCircledIcon /> Will be deleted
       </div>
       <Button
@@ -748,10 +873,12 @@ function EditEnvVarForm<T extends BaseEnvironmentVariable>({
   editIndex,
   onCancelEdit,
   renderEditExtra,
+  supportsSecrets,
 }: {
   editIndex: number;
   onCancelEdit: () => void;
   renderEditExtra?: (props: { formKey: string; envVar: T }) => React.ReactNode;
+  supportsSecrets: boolean;
 }) {
   const nameId = useId();
   const nameTipId = useId();
@@ -763,10 +890,14 @@ function EditEnvVarForm<T extends BaseEnvironmentVariable>({
   const { value } = envVar;
   const formKey = `editedVars[${editIndex}].newEnvVar`;
   const wasSecret = oldEnvVar.secret === true;
+  const { onValueSettled, onKindChosen } = useKindAutoPick(
+    formKey,
+    supportsSecrets,
+  );
 
   return (
     <div className="animate-fadeInFromLoading">
-      <div className={ENVIRONMENT_VARIABLES_ROW_CLASSES}>
+      <div className={rowClasses(supportsSecrets)}>
         <label
           htmlFor={nameId}
           className={`flex flex-col gap-1 ${ENVIRONMENT_VARIABLE_NAME_COLUMN}`}
@@ -794,14 +925,22 @@ function EditEnvVarForm<T extends BaseEnvironmentVariable>({
             <EnvVarNameInput formKey={`${formKey}.name`} id={nameId} />
           )}
         </label>
-        <label htmlFor={valueId} className="flex grow flex-col flex-wrap gap-1">
+        <label
+          htmlFor={valueId}
+          className="flex min-w-0 grow flex-col flex-wrap gap-1"
+        >
           <EnvVarValueInput
             formKey={`${formKey}.value`}
             id={valueId}
             placeholder={wasSecret ? "Enter a new value" : undefined}
             autoFocus={wasSecret}
+            onSettled={onValueSettled}
+            variableFormKey={supportsSecrets ? formKey : undefined}
           />
         </label>
+        {supportsSecrets && (
+          <EnvVarKindSwitch formKey={formKey} onChoose={onKindChosen} />
+        )}
         <Button
           type="button"
           variant="neutral"
@@ -838,6 +977,7 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
   disabledTipForDelete,
   renderDisplayExtra,
   renderEditExtra,
+  supportsSecrets,
 }: {
   environmentVariable: T;
   canEdit: boolean;
@@ -846,6 +986,7 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
   disabledTipForDelete?: React.ReactNode;
   renderDisplayExtra?: (props: { envVar: T }) => React.ReactNode;
   renderEditExtra?: (props: { formKey: string; envVar: T }) => React.ReactNode;
+  supportsSecrets: boolean;
 }) {
   const formState = useFormikContext<FormState<T>>();
 
@@ -857,6 +998,7 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
     return (
       <EditEnvVarForm
         editIndex={editIndex}
+        supportsSecrets={supportsSecrets}
         onCancelEdit={() => {
           const newEditedVars = [
             ...formState.values.editedVars.slice(0, editIndex),
@@ -892,12 +1034,14 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
           void formState.setFieldValue("deletedVars", newDeletedVars);
         }}
         renderDisplayExtra={renderDisplayExtra}
+        supportsSecrets={supportsSecrets}
       />
     );
   }
 
   return (
     <DisplayEnvVar
+      supportsSecrets={supportsSecrets}
       canEdit={canEdit}
       canDelete={canDelete}
       disabledTipForEdit={disabledTipForEdit}
@@ -910,7 +1054,10 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
             oldEnvVar: environmentVariable,
             newEnvVar: environmentVariable.secret
               ? { ...cloneDeep(environmentVariable), value: "" }
-              : cloneDeep(environmentVariable),
+              : withDetectedKind(
+                  cloneDeep(environmentVariable),
+                  supportsSecrets,
+                ),
           },
         ]);
       }}
@@ -925,6 +1072,14 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
   );
 }
 
+// A counter rather than crypto.randomUUID(), which exists only in secure
+// contexts, and a self-hosted dashboard can be served over plain HTTP.
+let lastNewVarRowId = 0;
+function nextNewVarRowId() {
+  lastNewVarRowId += 1;
+  return lastNewVarRowId;
+}
+
 function NewEnvVars<T extends BaseEnvironmentVariable>({
   existingEnvVars,
   canCreate,
@@ -932,6 +1087,7 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
   renderEditExtra,
   renderSaveButton,
   initEnvVar,
+  supportsSecrets,
 }: {
   existingEnvVars: Array<T>;
   renderSaveButton?: RenderSaveButton;
@@ -939,6 +1095,7 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
   disabledTipForCreate?: React.ReactNode;
   renderEditExtra?: (props: { formKey: string; envVar: T }) => React.ReactNode;
   initEnvVar: (envVar: { name: string; value: string }) => T;
+  supportsSecrets: boolean;
 }) {
   const formState = useFormikContext<FormState<T>>();
 
@@ -947,12 +1104,25 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
     formState.values.newVars.length > 0 ||
     formState.values.deletedVars.length > 0;
 
+  // React keys for the rows of `newVars`, kept in step with it by the
+  // handlers below. Keying by index would give a row's component state, such
+  // as whether its kind was chosen with the switch, to the row that takes its
+  // place when one is removed.
+  const rowIds = useRef<number[]>([]);
+  if (rowIds.current.length !== formState.values.newVars.length) {
+    // The list was replaced from outside: initial values, or the reset after
+    // saving.
+    rowIds.current = formState.values.newVars.map(nextNewVarRowId);
+  }
+
   const handlePaste = (
     index: number,
     envVars: Array<BaseEnvironmentVariable>,
   ) => {
-    const pastedVars = envVars.map(({ name, value }) =>
-      initEnvVar({ name, value }),
+    const pastedVars = envVars.map(({ name, value, secret }) =>
+      secret && supportsSecrets
+        ? { ...initEnvVar({ name, value }), secret }
+        : withDetectedKind(initEnvVar({ name, value }), supportsSecrets),
     );
     const { newVars } = formState.values;
     const previousTouched = formState.touched.newVars;
@@ -968,6 +1138,10 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
       .map((_, rowIndex) => rowIndex)
       .filter((rowIndex) => rowIndex !== index || keepTarget);
 
+    rowIds.current = [
+      ...keptIndices.map((rowIndex) => rowIds.current[rowIndex]),
+      ...pastedVars.map(nextNewVarRowId),
+    ];
     void formState.setFieldValue("newVars", [
       ...keptIndices.map((rowIndex) => newVars[rowIndex]),
       ...pastedVars,
@@ -988,14 +1162,18 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
           <div className="divide-y divide-border-transparent border-t">
             {formState.values.newVars.map((envVar, index) => (
               <NewEnvVar
-                key={index}
+                key={rowIds.current[index]}
                 newVarIndex={index}
                 envVar={envVar}
+                supportsSecrets={supportsSecrets}
                 onDelete={() => {
                   const newVars = [
                     ...formState.values.newVars.slice(0, index),
                     ...formState.values.newVars.slice(index + 1),
                   ];
+                  rowIds.current = rowIds.current.filter(
+                    (_, rowIndex) => rowIndex !== index,
+                  );
                   void formState.setFieldValue("newVars", newVars);
 
                   // https://github.com/jaredpalmer/formik/issues/2059#issuecomment-612733378
@@ -1024,6 +1202,7 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
             type="button"
             variant="neutral"
             onClick={() => {
+              rowIds.current = [...rowIds.current, nextNewVarRowId()];
               void formState.setFieldValue("newVars", [
                 ...formState.values.newVars,
                 initEnvVar({ name: "", value: "" }),
@@ -1048,16 +1227,22 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
               onClick={async () => {
                 const formattedEnvVars = existingEnvVars.map(
                   ({ name, value, secret }) => {
-                    const { formatted, warning } = formatEnvValueForDotfile(
-                      secret ? SECRET_ENV_VAR_PLACEHOLDER : value,
-                    );
-                    return { name, formatted, warning };
+                    if (secret) {
+                      // A comment, so that the copied text is a valid .env
+                      // file that holds no fake value.
+                      return {
+                        name,
+                        line: `# ${name}=${SECRET_ENV_VAR_PLACEHOLDER}`,
+                        warning: undefined,
+                      };
+                    }
+                    const { formatted, warning } =
+                      formatEnvValueForDotfile(value);
+                    return { name, line: `${name}=${formatted}`, warning };
                   },
                 );
                 await copyTextToClipboard(
-                  formattedEnvVars
-                    .map(({ name, formatted }) => `${name}=${formatted}`)
-                    .join("\n"),
+                  formattedEnvVars.map(({ line }) => line).join("\n"),
                 );
 
                 const warnings = formattedEnvVars.flatMap(
@@ -1126,6 +1311,7 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
   onPasteVariables,
   isLastVariable,
   renderEditExtra,
+  supportsSecrets,
 }: {
   newVarIndex: number;
   envVar: T;
@@ -1133,14 +1319,19 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
   onPasteVariables: (variables: Array<BaseEnvironmentVariable>) => void;
   isLastVariable: boolean;
   renderEditExtra?: (props: { formKey: string; envVar: T }) => React.ReactNode;
+  supportsSecrets: boolean;
 }) {
   const nameId = useId();
   const valueId = useId();
   const { value } = envVar;
   const formKey = `newVars[${newVarIndex}]`;
+  const { onValueSettled, onKindChosen } = useKindAutoPick(
+    formKey,
+    supportsSecrets,
+  );
 
   return (
-    <div className={ENVIRONMENT_VARIABLES_ROW_CLASSES}>
+    <div className={rowClasses(supportsSecrets)}>
       <label
         htmlFor={nameId}
         className={`flex flex-col gap-1 ${ENVIRONMENT_VARIABLE_NAME_COLUMN}`}
@@ -1161,9 +1352,14 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
         </div>
       </label>
 
-      <label htmlFor={valueId} className="flex grow flex-col gap-1">
+      <label htmlFor={valueId} className="flex min-w-0 flex-col gap-1">
         <div>
-          <EnvVarValueInput formKey={`${formKey}.value`} id={valueId} />
+          <EnvVarValueInput
+            formKey={`${formKey}.value`}
+            id={valueId}
+            onSettled={onValueSettled}
+            variableFormKey={supportsSecrets ? formKey : undefined}
+          />
           {value.length > 1 && value.startsWith('"') && value.endsWith('"') && (
             <Callout>
               Environment variables usually shouldn't be surrounded by quotes.
@@ -1173,6 +1369,9 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
           )}
         </div>
       </label>
+      {supportsSecrets && (
+        <EnvVarKindSwitch formKey={formKey} onChoose={onKindChosen} />
+      )}
 
       <Button
         tip="Remove"
@@ -1240,16 +1439,238 @@ function EnvVarNameInput({
   );
 }
 
+type EnvVarKind = "config" | "secret";
+
+// Both are readable by functions; the difference is whether the dashboard and
+// the CLI show the value. Neither is ever sent to your app's users.
+const CONFIG_TIP = (
+  <>
+    <strong className="font-semibold">Config</strong>: can be viewed in the
+    dashboard and CLI.
+  </>
+);
+const SECRET_TIP = (
+  <>
+    <strong className="font-semibold">Secret</strong>: can’t be viewed in the
+    dashboard or CLI once saved. Only the code in your functions can read it.
+  </>
+);
+const UNSET_TYPE_TIP =
+  "This variable was saved before you could choose Config or Secret. Its value is masked until you reveal it.";
+
+function EnvVarTypeHeader() {
+  return (
+    <div className="flex items-center gap-1">
+      <span className="text-sm text-content-secondary">Type</span>
+      <Tooltip
+        side="top"
+        aria-label="About types"
+        className={TOOLTIP_TRIGGER_FOCUS_CLASSES}
+        tip={
+          <div className="flex max-w-64 flex-col gap-2 text-left">
+            <div className="flex gap-1.5">
+              <GearIcon className="mt-0.5 size-3.5 shrink-0 text-content-secondary" />
+              <span>{CONFIG_TIP}</span>
+            </div>
+            <div className="flex gap-1.5">
+              <LockClosedIcon className="mt-0.5 size-3.5 shrink-0 text-content-secondary" />
+              <span>{SECRET_TIP}</span>
+            </div>
+          </div>
+        }
+      >
+        <InfoCircledIcon className="size-3.5 text-content-secondary" />
+      </Tooltip>
+    </div>
+  );
+}
+
+// Tooltip triggers drop the browser's outline, so they need a ring of their
+// own to show keyboard focus.
+const TOOLTIP_TRIGGER_FOCUS_CLASSES =
+  "flex items-center rounded-sm focus-visible:ring-2 focus-visible:ring-border-selected";
+
+const SECRET_VALUE_TIP = "The value of a secret can’t be viewed.";
+
+// Like a masked config value, without the button to reveal it.
+function SecretValueDisplay() {
+  return (
+    <div className="flex min-h-(--env-var-contents-height) items-center">
+      <Tooltip
+        tip={SECRET_VALUE_TIP}
+        aria-label="Value hidden"
+        className={TOOLTIP_TRIGGER_FOCUS_CLASSES}
+      >
+        <span
+          aria-hidden
+          className="font-mono text-xs text-content-tertiary select-none"
+        >
+          •••••••••••••••
+        </span>
+      </Tooltip>
+    </div>
+  );
+}
+
+function EnvVarTypeDisplay({ secret }: { secret: boolean | undefined }) {
+  if (secret === undefined) {
+    // Saved before types existed.
+    return (
+      <div className="flex h-(--env-var-contents-height) items-center text-xs text-content-secondary">
+        <Tooltip
+          tip={UNSET_TYPE_TIP}
+          aria-label="No type"
+          className={TOOLTIP_TRIGGER_FOCUS_CLASSES}
+        >
+          <span aria-hidden>—</span>
+        </Tooltip>
+      </div>
+    );
+  }
+  const Icon = secret ? LockClosedIcon : GearIcon;
+  return (
+    <div className="flex h-(--env-var-contents-height) items-center gap-1.5 text-xs text-content-secondary">
+      <Icon className="size-3.5 shrink-0" />
+      {secret ? "Secret" : "Config"}
+    </div>
+  );
+}
+
+// The `secret` field for a variable whose value is clearly one kind:
+// undefined, which is undecided, when it is neither.
+function detectedSecretField(envVar: BaseEnvironmentVariable) {
+  const kind = detectKind(envVar);
+  return kind === "unknown" ? undefined : kind === "secret";
+}
+
+// A variable whose kind is undecided takes the kind its value clearly has.
+function withDetectedKind<T extends BaseEnvironmentVariable>(
+  envVar: T,
+  supportsSecrets: boolean,
+): T {
+  if (!supportsSecrets || envVar.secret !== undefined) {
+    return envVar;
+  }
+  const secret = detectedSecretField(envVar);
+  return secret === undefined ? envVar : { ...envVar, secret };
+}
+
+// Picks the kind of the variable at `formKey` when the value typed or pasted
+// into it is clearly secret or clearly config. A kind chosen with the switch,
+// or already saved, is left alone.
+function useKindAutoPick(formKey: string, supportsSecrets: boolean) {
+  const formState = useFormikContext();
+  const chosenWithSwitch = useRef(false);
+  const autoPicked = useRef(false);
+  const secret = getIn(formState.values, `${formKey}.secret`) as
+    | boolean
+    | undefined;
+
+  return {
+    onValueSettled: (value: string) => {
+      if (!supportsSecrets || chosenWithSwitch.current) {
+        return;
+      }
+      if (secret !== undefined && !autoPicked.current) {
+        return;
+      }
+      const name = getIn(formState.values, `${formKey}.name`) as string;
+      const detected = detectedSecretField({ name, value });
+      autoPicked.current = detected !== undefined;
+      void formState.setFieldValue(`${formKey}.secret`, detected);
+    },
+    onKindChosen: () => {
+      chosenWithSwitch.current = true;
+    },
+  };
+}
+
+// Sets `secret` on the variable at `formKey`. Nothing is selected while it
+// is undefined, and saving then reports ERROR_KIND_UNDECIDED on the switch
+// through the browser's form validation.
+function EnvVarKindSwitch({
+  formKey,
+  onChoose,
+}: {
+  formKey: string;
+  onChoose: () => void;
+}) {
+  const formState = useFormikContext();
+  const secret = getIn(formState.values, `${formKey}.secret`) as
+    | boolean
+    | undefined;
+  const validityInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    validityInput.current?.setCustomValidity(
+      secret === undefined ? ERROR_KIND_UNDECIDED : "",
+    );
+  }, [secret]);
+  return (
+    <div className="flex h-(--env-var-contents-height) shrink-0 items-center">
+      {/* The switch is made of buttons, which take no part in form
+          validation. This input covers exactly the switch, so that the
+          browser points its validation message at the switch's center. */}
+      <div className="relative">
+        <input
+          ref={validityInput}
+          className="pointer-events-none absolute inset-0 opacity-0"
+          tabIndex={-1}
+          aria-hidden
+          value=""
+          onChange={() => {}}
+        />
+        <SegmentedControl<EnvVarKind>
+          size="sm"
+          // Matches the height of the name and value inputs beside it.
+          className="h-full"
+          value={secret === undefined ? null : secret ? "secret" : "config"}
+          onChange={(kind) => {
+            onChoose();
+            void formState.setFieldValue(
+              `${formKey}.secret`,
+              kind === "secret",
+            );
+          }}
+          options={[
+            {
+              value: "config",
+              label: <GearIcon aria-label="Config" className="size-3.5" />,
+              tip: CONFIG_TIP,
+            },
+            {
+              value: "secret",
+              label: (
+                <LockClosedIcon aria-label="Secret" className="size-3.5" />
+              ),
+              tip: SECRET_TIP,
+            },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}
+
 function EnvVarValueInput({
   formKey,
   id,
   autoFocus = false,
   placeholder,
+  onSettled,
+  variableFormKey,
 }: {
   formKey: string;
   id: string;
   autoFocus?: boolean;
   placeholder?: string;
+  /** Called with the value once it is pasted or the field loses focus. */
+  onSettled?: (value: string) => void;
+  /**
+   * The form key of the variable this value belongs to, when it can be a
+   * secret. The input then warns while the variable is set to Config and
+   * its value looks like a credential.
+   */
+  variableFormKey?: string;
 }) {
   const formState = useFormikContext();
   const error = (formState.errors as Record<string, string>)[formKey];
@@ -1262,6 +1683,30 @@ function EnvVarValueInput({
   const hasReturnCharacter = value.includes("\n");
   const emptyStringWarning =
     touched && value === "" ? "This value is an empty string." : "";
+  // Pasting `NAME=[Secret omitted]` (the uncommented form) keeps the text as
+  // the value: unlike the CLI's `env set --from-file`, which skips it, the
+  // form can say what saving it does.
+  const secretPlaceholderWarning =
+    value === SECRET_ENV_VAR_PLACEHOLDER
+      ? `This is the placeholder Convex shows in place of a secret’s value, not the secret itself. Saving sets the value to the literal text “${SECRET_ENV_VAR_PLACEHOLDER}”.`
+      : "";
+
+  // Follows the variable's state rather than the moment Config is chosen, so
+  // that it shows whatever the order: Config chosen before the value is
+  // pasted, a saved Config variable given a new value, or a pasted .env file.
+  // The warning goes one way because the two mistakes cost differently: a
+  // credential set to Config is visible to everyone with access to the
+  // deployment, while config set to Secret only can't be read back, which
+  // someone may want for an internal URL or a numeric code.
+  const credentialWarning =
+    variableFormKey !== undefined &&
+    getIn(formState.values, `${variableFormKey}.secret`) === false &&
+    detectKind({
+      name: getIn(formState.values, `${variableFormKey}.name`) as string,
+      value,
+    }) === "secret"
+      ? WARNING_CONFIG_LOOKS_LIKE_SECRET
+      : "";
 
   // Build whitespace warning message
   let whitespaceWarning = "";
@@ -1311,17 +1756,27 @@ function EnvVarValueInput({
           hint: error,
           hintStyle: "error" as const,
         }
-      : emptyStringWarning
+      : secretPlaceholderWarning
         ? {
-            hint: emptyStringWarning,
+            hint: secretPlaceholderWarning,
             hintStyle: "warning" as const,
           }
-        : whitespaceWarning
+        : credentialWarning
           ? {
-              hint: whitespaceWarning,
+              hint: credentialWarning,
               hintStyle: "warning" as const,
             }
-          : { hint: null, hintStyle: null };
+          : emptyStringWarning
+            ? {
+                hint: emptyStringWarning,
+                hintStyle: "warning" as const,
+              }
+            : whitespaceWarning
+              ? {
+                  hint: whitespaceWarning,
+                  hintStyle: "warning" as const,
+                }
+              : { hint: null, hintStyle: null };
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -1357,6 +1812,15 @@ function EnvVarValueInput({
           )}
           disabled={formState.isSubmitting}
           {...formState.getFieldProps(formKey)}
+          onBlur={(e) => {
+            formState.handleBlur(e);
+            onSettled?.(e.currentTarget.value);
+          }}
+          onPaste={(e) => {
+            // The pasted text reaches the textarea after this event.
+            const textarea = e.currentTarget;
+            setTimeout(() => onSettled?.(textarea.value));
+          }}
           autoComplete="off"
           spellCheck={false}
           autoFocus={autoFocus}

@@ -1,6 +1,6 @@
 {
   "name": "@convex-dev/eslint-plugin",
-  "version": "6.0.0",
+  "version": "6.0.1",
   "license": "Apache-2.0",
   "type": "module",
   "homepage": "https://docs.convex.dev/eslint",
@@ -24,6 +24,7 @@
     "typescript": "^5.9.2"
   },
   "peerDependencies": {
+    "eslint": "^8.57.0 || ^9.0.0 || ^10.0.0",
     "convex": "^1.43.0"
   },
   "devDependencies": {

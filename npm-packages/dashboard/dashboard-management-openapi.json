@@ -1300,6 +1300,83 @@
         }
       }
     },
+    "/teams/{team_id}/integrations/{integration}/start_authorization": {
+      "post": {
+        "operationId": "start_integration_authorization",
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "description": "Team to connect",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "integration",
+            "in": "path",
+            "description": "Integration slug, e.g. `daytona`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartIntegrationAuthorizationResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/integrations/{integration}/callback": {
+      "post": {
+        "operationId": "complete_integration_authorization",
+        "parameters": [
+          {
+            "name": "integration",
+            "in": "path",
+            "description": "Integration slug, e.g. `daytona`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteIntegrationAuthorizationArgs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompleteIntegrationAuthorizationResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/delete_access_token": {
       "post": {
         "operationId": "delete_access_token",
@@ -1433,7 +1510,7 @@
     },
     "/teams/{team_id}/agents/link_claim": {
       "post": {
-        "summary": "Claims an agent for the team and links its WorkOS claim attempt to the\nsigned-in member. Linking the same attempt again replaces its team and name.\nAn agent that has a guest team brings its guest team project into the team.",
+        "summary": "Claims an agent for the team and links its WorkOS claim attempt to the\nsigned-in member. Linking the same attempt again replaces its team and name.\nOnly an agent with a guest team can be claimed, and the claim moves its\nguest team project into the team.",
         "operationId": "link_agent_claim",
         "parameters": [
           {
@@ -2260,6 +2337,18 @@
             "required": false,
             "schema": {
               "type": "string"
+            },
+            "style": "form"
+          },
+          {
+            "name": "topN",
+            "in": "query",
+            "description": "How many items a ranked query keeps, from 1 to 50. When omitted, the\nquery uses its own default.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
             },
             "style": "form"
           }
@@ -3771,7 +3860,9 @@
           "updateDeployment",
           "createCustomRole",
           "updateCustomRole",
-          "deleteCustomRole"
+          "deleteCustomRole",
+          "authorizeAgent",
+          "revokeAgent"
         ]
       },
       "AuditLogActor": {
@@ -4226,6 +4317,45 @@
       "CloudDeploymentName": {
         "type": "string",
         "description": "Example instance names:\n\ntall-sheep-123\n\ntest-tall-sheep-123  # Prefix of test for internal testing"
+      },
+      "CompleteIntegrationAuthorizationArgs": {
+        "type": "object",
+        "required": [
+          "code",
+          "state",
+          "sessionBinding"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "sessionBinding": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompleteIntegrationAuthorizationResponse": {
+        "type": "object",
+        "required": [
+          "teamId",
+          "teamSlug",
+          "accountName"
+        ],
+        "properties": {
+          "teamId": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "teamSlug": {
+            "$ref": "#/components/schemas/TeamSlug"
+          },
+          "accountName": {
+            "type": "string"
+          }
+        }
       },
       "ConfigurePeriodicBackupArgs": {
         "type": "object",
@@ -7009,7 +7139,8 @@
           "deployment:usageLimits:view",
           "deployment:usageLimits:write",
           "deployment:usage:view",
-          "deployment:aiGateway:use"
+          "deployment:aiGateway:use",
+          "deployment:integrations:createIdentityToken"
         ]
       },
       "RoleStatementActions": {
@@ -7335,6 +7466,21 @@
             "items": {
               "$ref": "#/components/schemas/TeamMemberCustomRole"
             }
+          }
+        }
+      },
+      "StartIntegrationAuthorizationResponse": {
+        "type": "object",
+        "required": [
+          "authorizeUrl",
+          "sessionBinding"
+        ],
+        "properties": {
+          "authorizeUrl": {
+            "type": "string"
+          },
+          "sessionBinding": {
+            "type": "string"
           }
         }
       },

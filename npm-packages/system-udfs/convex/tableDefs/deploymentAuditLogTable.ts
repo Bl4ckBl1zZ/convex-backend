@@ -27,19 +27,28 @@ const auditLogEventValidator = <
     metadata: v.object(metadata),
   });
 
+// Whether the variable is a secret; null while that is undecided. Events
+// written before visibility was recorded have no such field.
+const recordedVisibility = v.optional(v.union(v.boolean(), v.null()));
+
 const createEnvironmentVariable = auditLogEventValidator(
   "create_environment_variable",
-  { variable_name: v.string() },
+  { variable_name: v.string(), secret: recordedVisibility },
 );
 
 const deleteEnvironmentVariable = auditLogEventValidator(
   "delete_environment_variable",
-  { variable_name: v.string() },
+  // `secret` is the visibility the variable had.
+  { variable_name: v.string(), secret: recordedVisibility },
 );
 
 const updateEnvironmentVariable = auditLogEventValidator(
   "update_environment_variable",
-  { variable_name: v.string() },
+  {
+    variable_name: v.string(),
+    secret: recordedVisibility,
+    previous_secret: recordedVisibility,
+  },
 );
 
 const replaceEnvironmentVariable = auditLogEventValidator(
@@ -365,6 +374,25 @@ const setExportExpiration = auditLogEventValidator("set_export_expiration", {
   expiration_ts_ms: v.int64(),
 });
 
+const deleteExport = auditLogEventValidator("delete_export", {
+  id: v.string(),
+});
+
+const backupScheduleConfig = v.object({
+  cronspec: v.string(),
+  expiration_delta_seconds: v.int64(),
+  include_storage: v.boolean(),
+});
+
+const setBackupSchedule = auditLogEventValidator("set_backup_schedule", {
+  previous: v.union(v.null(), backupScheduleConfig),
+  current: backupScheduleConfig,
+});
+
+const deleteBackupSchedule = auditLogEventValidator("delete_backup_schedule", {
+  config: backupScheduleConfig,
+});
+
 const auditTopics = v.union(v.array(v.string()), v.null());
 const auditOptionalString = v.union(v.string(), v.null());
 
@@ -547,6 +575,9 @@ const deploymentAuditLogTable = defineTable(
     downloadExport,
     cancelExport,
     setExportExpiration,
+    deleteExport,
+    setBackupSchedule,
+    deleteBackupSchedule,
     createIntegration,
     updateIntegration,
     deleteIntegration,

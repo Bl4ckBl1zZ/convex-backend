@@ -1,5 +1,6 @@
 import { Button } from "@ui/Button";
 import { Tooltip } from "@ui/Tooltip";
+import { ProBadge } from "@common/elements/ProBadge";
 import { TimestampDistance } from "@common/elements/TimestampDistance";
 import { toast } from "@common/lib/utils";
 import { Sheet } from "@ui/Sheet";
@@ -72,9 +73,6 @@ export function Backups({
   const canCreate = useIsOperationAllowed("CreateBackups");
   const canImport = useIsOperationAllowed("ImportBackups");
   const canDelete = useIsOperationAllowed("DeleteBackups");
-  // Periodic backup config/disable are management-plane actions (not
-  // data-plane DeploymentOps), so they go through useHasCustomRolePermission
-  // directly instead of useIsOperationAllowed.
   const canConfigurePeriodicCustom = useHasCustomRolePermission(
     team.id,
     "deployment:backups:configurePeriodic",
@@ -128,23 +126,17 @@ export function Backups({
                 canDisablePeriodic={canDisablePeriodic}
               />
             ) : (
-              <Tooltip
-                tip="Automatic backups are only available on the Pro plan."
-                className="flex items-center gap-3"
-              >
-                <div className="flex items-center gap-2 text-sm">
-                  <span>Backup</span>
-                  <span className="w-fit cursor-not-allowed rounded-md border bg-background-secondary px-3 py-1.5 text-content-secondary">
-                    Never
-                  </span>
-                </div>
-                <span
-                  className="h-fit rounded-sm bg-util-accent px-1.5 py-1 text-xs font-semibold tracking-wider text-white uppercase"
-                  title="Only available on the Pro plan"
-                >
-                  Pro
-                </span>
-              </Tooltip>
+              <div className="flex items-center gap-3">
+                <Tooltip tip="Automatic backups are only available on the Pro plan.">
+                  <div className="flex items-center gap-2 text-sm">
+                    <span>Backup</span>
+                    <span className="w-fit cursor-not-allowed rounded-md border bg-background-secondary px-3 py-1.5 text-content-secondary">
+                      Never
+                    </span>
+                  </div>
+                </Tooltip>
+                <ProBadge href={`/t/${team.slug}/settings/billing`} />
+              </div>
             )}
           </div>
           <BackupProCallouts
@@ -285,7 +277,7 @@ export function AutomaticBackupSelector({
         `Updated automatic backups to include ${newValue ? "file storage" : "tables only"}.`,
       );
     } catch {
-      // `useBBMutation` has already toasted the failure, and dropping the
+      // The mutation already toasted the failure, and dropping the
       // pending value below falls back to the unchanged server value.
     } finally {
       // The mutation revalidates the config before it resolves, so the server
@@ -503,6 +495,8 @@ export function BackupScheduleSelectorInner({
             });
             toast("success", "Your backup schedule was modified.");
           }
+        } catch {
+          return;
         } finally {
           setIsSubmitting(false);
         }

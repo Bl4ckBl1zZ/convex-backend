@@ -32,7 +32,10 @@ import {
   syncAuthKitConfigAfterPush,
   ensureAuthKitProvisionedBeforeBuild,
 } from "./workos/workos.js";
-import { handleDashboard } from "./localDeployment/dashboard.js";
+import {
+  dashboardUrlForPort,
+  handleDashboard,
+} from "./localDeployment/dashboard.js";
 import { loadDeploymentConfig } from "./localDeployment/filePaths.js";
 import { LocalDeploymentError } from "./localDeployment/errors.js";
 
@@ -111,7 +114,7 @@ export async function devAgainstDeployment(
         ),
       });
     }
-    await handleDashboard(
+    const { dashboardPort } = await handleDashboard(
       ctx,
       {
         name: credentials.deploymentName,
@@ -121,6 +124,9 @@ export async function devAgainstDeployment(
       {
         backendVersion: credentials.backendVersion,
       },
+    );
+    logMessage(
+      `View the Convex dashboard at ${dashboardUrlForPort(dashboardPort)}`,
     );
   }
 
@@ -386,8 +392,13 @@ export async function watchAndPush(
           // eslint-disable-next-line no-restricted-syntax
           throw e;
         }
+        // A fatal error, such as a declined large-index confirmation on
+        // `convex dev --prod`, ends `convex dev` in both --once and watch
+        // modes. Exit here with the code passed to `ctx.crash`, since
+        // `devAgainstDeployment` calls `flushAndExit(0)` once this returns.
+        // `WatchContext.crash` already sent the error to Sentry.
         if (e.errorType === "fatal") {
-          break;
+          return await outerCtx.flushAndExit(e.exitCode ?? 1);
         }
         // Retry after an exponential backoff if we hit a transient error.
         if (e.errorType === "transient" || e.errorType === "already handled") {

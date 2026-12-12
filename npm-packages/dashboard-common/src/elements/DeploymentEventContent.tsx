@@ -49,6 +49,19 @@ function useSchemaCode(schema: null | string): string {
   }, [schema]);
 }
 
+function formatBackupSchedule(config: {
+  cronspec: string;
+  expiration_delta_seconds: bigint;
+  include_storage: boolean;
+}): string {
+  const seconds = Number(config.expiration_delta_seconds);
+  const retention =
+    seconds % 86400 === 0
+      ? `${seconds / 86400} days`
+      : `${seconds.toLocaleString()} seconds`;
+  return `${config.cronspec}, ${retention} retention, file storage ${config.include_storage ? "included" : "excluded"}`;
+}
+
 export function DeploymentEventContent({
   event,
   inPanel = false,
@@ -112,6 +125,21 @@ export function DeploymentEventContent({
       body = UsageLimitUpdateBody({ event });
       break;
 
+    case "set_backup_schedule":
+      body = (
+        <>
+          {event.metadata.previous && (
+            <div>Previous: {formatBackupSchedule(event.metadata.previous)}</div>
+          )}
+          <div>Current: {formatBackupSchedule(event.metadata.current)}</div>
+        </>
+      );
+      break;
+
+    case "delete_backup_schedule":
+      body = <div>{formatBackupSchedule(event.metadata.config)}</div>;
+      break;
+
     case "create_integration":
     case "delete_integration":
       body = event.metadata.config ? (
@@ -151,6 +179,7 @@ export function DeploymentEventContent({
     case "download_export":
     case "cancel_export":
     case "set_export_expiration":
+    case "delete_export":
     case "add_documents":
     case "delete_documents":
     case "update_documents":
@@ -303,6 +332,16 @@ export function ActionText({ event }: { event: DeploymentAuditLogEvent }) {
             sourceCloudBackupId={Number(
               event.metadata.requestor.sourceCloudBackupId,
             )}
+          />
+        );
+      }
+      if (event.metadata.requestor.type === "restore") {
+        const { sourceDeploymentName, sourceRequestedTime } =
+          event.metadata.requestor;
+        return (
+          <CloudImport
+            sourceDeploymentName={sourceDeploymentName}
+            sourceRequestedTime={Number(sourceRequestedTime)}
           />
         );
       }
@@ -463,9 +502,12 @@ export function ActionText({ event }: { event: DeploymentAuditLogEvent }) {
       );
 
     case "cancel_export":
+    case "delete_export":
       return (
         <>
-          <span>canceled </span>
+          <span>
+            {event.action === "cancel_export" ? "canceled" : "deleted"}{" "}
+          </span>
           <Tooltip
             tip={<span className="font-mono">{event.metadata.id}</span>}
             maxWidthClassName="max-w-md"
@@ -492,6 +534,14 @@ export function ActionText({ event }: { event: DeploymentAuditLogEvent }) {
           </span>
         </>
       );
+
+    case "set_backup_schedule":
+      return event.metadata.previous
+        ? "updated the backup schedule"
+        : "set the backup schedule";
+
+    case "delete_backup_schedule":
+      return "deleted the backup schedule";
 
     case "create_integration":
       return (
