@@ -51,6 +51,10 @@ export type UnitPrice = {
   hasDiscount: boolean;
 };
 
+export type CloudImportSource =
+  | { sourceCloudBackupId: number }
+  | { sourceDeploymentName: string; sourceRequestedTime: number };
+
 export type DeploymentInfo = (
   | {
       ok: true;
@@ -330,7 +334,7 @@ export type DeploymentInfo = (
       workosTeamId: string;
     }>;
   };
-  CloudImport(props: { sourceCloudBackupId: number }): JSX.Element;
+  CloudImport(props: CloudImportSource): JSX.Element;
   TeamMemberLink(props: {
     memberId?: number | null;
     name: string;
@@ -357,11 +361,7 @@ export type DeploymentInfo = (
   workosIntegrationEnabled: boolean;
   /** Shows schema validation and index backfill progress on the health page. */
   healthDeployProgressEnabled: boolean;
-  s3ExportIntegrationEnabled: boolean;
   connectionStateCheckIntervalMs: number;
-  /** Whether the Fivetran integration card reports the progress of active
-   *  data syncs. */
-  showFivetranSyncProgress: boolean;
   /** Renders the functions sidebar as a virtualized tree. */
   virtualizedFunctionsSidebarEnabled: boolean;
   /** Lets environment variables be created as secrets or turned into one. */

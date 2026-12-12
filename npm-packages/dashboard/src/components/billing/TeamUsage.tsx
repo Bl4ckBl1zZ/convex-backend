@@ -65,6 +65,10 @@ import {
 } from "./TeamUsageByFunctionChart";
 import { UsageBarChart, UsageStackedBarChart } from "./UsageBarChart";
 import { UsageChartPeriodContext } from "./DailyChart";
+import {
+  UsageCsvExportContext,
+  useUsageCsvExportButton,
+} from "./ExportCsvButton";
 import { UsageByProjectChart } from "./UsageByProjectChart";
 import { UsageByFunctionChart } from "./UsageByFunctionChart";
 import { FunctionBreakdownMovedNotice } from "./FunctionBreakdownMovedNotice";
@@ -250,8 +254,17 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
   // A project slug resolves to its ID asynchronously; until then, usage
   // queries would read the whole team's usage.
   const projectPending = !!query.projectSlug && projectId === null;
-  const { dashboardShowCashUsage, usageHideFunctionBreakdown } =
-    useLaunchDarkly();
+  const {
+    dashboardShowCashUsage,
+    usageHideFunctionBreakdown,
+    usageDailySpendChart,
+  } = useLaunchDarkly();
+  // Prices load only with dashboardShowCashUsage.
+  const showDailySpend =
+    dashboardShowCashUsage &&
+    usageDailySpendChart &&
+    !isFiltered &&
+    pricing.status !== "unavailable";
   const pricedUsage = useUsageByPricingPeriod({
     teamId: team.id,
     pricing,
@@ -395,6 +408,8 @@ function TeamUsageContents({ team }: { team: TeamResponse }) {
                   subscriptionLoading={subscription === undefined}
                   showEntitlements={showEntitlements}
                   isCurrentBillingPeriod={isCurrentBillingPeriod}
+                  showDailySpend={showDailySpend}
+                  aiGatewayCostByDay={aiGatewayCostByDay}
                 />
                 {usageHideFunctionBreakdown ? (
                   <TeamUsageSection
@@ -796,6 +811,7 @@ function DeploymentCountUsage({
 
   return (
     <TeamUsageSection
+      exportName="Deployments"
       header={
         <>
           <h3 className="py-2">Deployments</h3>
@@ -1295,6 +1311,7 @@ export function FunctionCallsUsage({
 
   return (
     <TeamUsageSection
+      exportName="Function calls"
       header={
         <>
           <h3 className="py-2">Function calls</h3>
@@ -1423,6 +1440,7 @@ function ComputeUsage({
 
   return (
     <TeamUsageSection
+      exportName={title}
       header={
         <>
           <h3 className="py-2">{title}</h3>
@@ -1560,6 +1578,7 @@ function DatabaseStorageUsage({
 
   return (
     <TeamUsageSection
+      exportName="Database Storage"
       header={
         <>
           <h3 className="py-2">Database Storage</h3>
@@ -1738,6 +1757,7 @@ function DatabaseIOUsage({
 
   return (
     <TeamUsageSection
+      exportName="Database I/O"
       header={
         <>
           <h3 className="py-2">Database I/O</h3>
@@ -1846,6 +1866,7 @@ function SearchStorageUsage({
 
   return (
     <TeamUsageSection
+      exportName="Search Storage"
       header={
         <>
           <h3 className="py-2">Search Storage</h3>
@@ -1913,7 +1934,10 @@ function FileStorageUsage({
   );
 
   return (
-    <TeamUsageSection header={<h3 className="py-2">File Storage</h3>}>
+    <TeamUsageSection
+      exportName="File Storage"
+      header={<h3 className="py-2">File Storage</h3>}
+    >
       <div className="px-4">
         {error ? (
           <UsageDataError entity="File storage" />
@@ -1949,7 +1973,10 @@ function AuditLogBandwidthUsage({
   );
 
   return (
-    <TeamUsageSection header={<h3 className="py-2">Audit Log Bandwidth</h3>}>
+    <TeamUsageSection
+      exportName="Audit Log Bandwidth"
+      header={<h3 className="py-2">Audit Log Bandwidth</h3>}
+    >
       <div className="px-4">
         {error ? (
           <UsageDataError entity="Audit log bandwidth" />
@@ -2015,6 +2042,7 @@ function AiGatewayCostUsage({
   return (
     <div data-testid="ai-gateway-usage">
       <TeamUsageSection
+        exportName="AI Gateway"
         header={
           <>
             <h3 className="py-2">AI Gateway</h3>
@@ -2115,6 +2143,7 @@ function DataEgressUsage({
 
   return (
     <TeamUsageSection
+      exportName="Data Egress"
       header={
         <>
           <h3 className="py-2">Data Egress</h3>
@@ -2213,6 +2242,7 @@ function SearchQueriesUsage({
 
   return (
     <TeamUsageSection
+      exportName="Search Queries"
       header={
         <>
           <h3 className="py-2">Search Queries</h3>
@@ -2286,12 +2316,19 @@ function useHasSubscription(teamId?: number): boolean | undefined {
 
 function TeamUsageSection({
   header,
+  exportName,
   children,
   stickyHeader,
 }: React.PropsWithChildren<{
   header: React.ReactNode;
+  /** Prefixes the names of CSV files exported from the section's charts. */
+  exportName?: string;
   stickyHeader?: boolean;
 }>) {
+  const { usageCsvExport } = useLaunchDarkly();
+  const { register, button: exportButton } = useUsageCsvExportButton(
+    exportName ?? "usage",
+  );
   return (
     <section>
       <header
@@ -2301,12 +2338,17 @@ function TeamUsageSection({
             : undefined
         }
       >
-        <div className="flex w-full flex-wrap items-center justify-between gap-4 rounded-t-lg border bg-background-secondary p-4 py-2">
+        {/* The title takes the free space, so the header's controls and the
+            Export CSV button sit together on the right. */}
+        <div className="flex w-full flex-wrap items-center gap-2 rounded-t-lg border bg-background-secondary p-4 py-2 [&>h3]:mr-auto">
           {header}
+          {usageCsvExport && exportButton}
         </div>
       </header>
       <Sheet padding={false} className="rounded-t-none border-t-0 py-4">
-        {children}
+        <UsageCsvExportContext.Provider value={register}>
+          {children}
+        </UsageCsvExportContext.Provider>
       </Sheet>
     </section>
   );

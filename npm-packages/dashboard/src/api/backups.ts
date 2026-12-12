@@ -1,11 +1,30 @@
-import { components, CloudBackupResponse } from "generatedApi";
+import {
+  components,
+  CloudBackupResponse,
+  ConfigurePeriodicBackupArgs,
+  PeriodicBackupConfig,
+  RequestCloudBackupArgs,
+} from "generatedApi";
 import { PlatformDeploymentResponse } from "@convex-dev/platform/managementApi";
 import { Id } from "system-udfs/convex/_generated/dataModel";
+import { usePaginatedQuery_experimental } from "convex/react";
+import { useEffect } from "react";
+import { useInterval, useUpdate } from "react-use";
+import udfs from "@common/udfs";
+import {
+  useGetDeploymentBackupSchedule,
+  useRequestDeploymentBackup,
+  useUpdateDeploymentBackupSchedule,
+} from "hooks/deploymentApi";
+import { useLaunchDarkly } from "hooks/useLaunchDarkly";
 import { useBBQuery, useBBMutation } from "./api";
 
 // Annotate the backup response with a bit more information.
 // TODO: Figure out how to type the enum better on big brain's end.
-export type BackupResponse = Omit<CloudBackupResponse, "snapshotId" | "state"> &
+type BigBrainBackupResponse = Omit<
+  CloudBackupResponse,
+  "snapshotId" | "state"
+> &
   (
     | {
         state: "complete" | "inProgress";
@@ -15,12 +34,78 @@ export type BackupResponse = Omit<CloudBackupResponse, "snapshotId" | "state"> &
     | { state: "requested" | "failed" | "canceled" }
   );
 
-export type PeriodicBackupConfig = {
-  sourceDeploymentId: number;
-  cronspec: string;
-  expirationDeltaSecs: number;
-  nextRun: number;
+type DeploymentBackupResponse = Omit<
+  BigBrainBackupResponse,
+  "id" | "expirationTime" | "snapshotId"
+> & {
+  id: null;
+  snapshotId: Id<"_exports">;
+  expirationTime: number | null;
+  progressMessage?: string | null;
 };
+
+export type BackupResponse = BigBrainBackupResponse | DeploymentBackupResponse;
+
+const backupPageSize = 50;
+
+export function useListDeploymentCloudBackups(
+  deployment:
+    | Extract<PlatformDeploymentResponse, { kind: "cloud" }>
+    | undefined,
+) {
+  const { data, canLoadMore, loadMore, error, status } =
+    usePaginatedQuery_experimental({
+      query: udfs.latestExport.listCloudBackups,
+      args: deployment ? {} : "skip",
+      initialNumItems: backupPageSize,
+    });
+  useEffect(() => {
+    if (canLoadMore) loadMore(backupPageSize);
+  }, [canLoadMore, loadMore]);
+
+  const now = Date.now();
+  const backups =
+    deployment && status === "success" && !canLoadMore
+      ? data
+          .map(
+            (backup): DeploymentBackupResponse => ({
+              id: null,
+              snapshotId: backup._id,
+              sourceDeploymentId: deployment.id,
+              sourceDeploymentName: deployment.name,
+              requestedTime: backup._creationTime,
+              includeStorage: backup.format.include_storage,
+              expirationTime: timestampMillis(backup.expiration_ts),
+              completedTime: timestampMillis(backup.complete_ts),
+              progressMessage: backup.progress_message,
+              state:
+                backup.state === "completed"
+                  ? "complete"
+                  : backup.state === "in_progress"
+                    ? "inProgress"
+                    : backup.state,
+            }),
+          )
+          .filter(
+            (backup) =>
+              backup.state === "requested" ||
+              backup.state === "inProgress" ||
+              backup.expirationTime === null ||
+              backup.expirationTime > now,
+          )
+      : undefined;
+  const update = useUpdate();
+  // A subscription can stay idle as a backup's expiration passes.
+  useInterval(
+    update,
+    backups?.some((backup) => backup.state === "complete") ? 5000 : null,
+  );
+  return { backups, error };
+}
+
+function timestampMillis(timestamp: bigint | undefined) {
+  return timestamp === undefined ? null : Number(timestamp / BigInt(1000000));
+}
 
 export function useListCloudBackups(
   deploymentId: number | undefined | null,
@@ -65,7 +150,9 @@ export function useGetCloudBackup(cloudBackupId?: number) {
 export function useRequestCloudBackup(
   deploymentId?: components["schemas"]["DeploymentId"],
 ) {
-  return useBBMutation({
+  const { deploymentCloudBackups } = useLaunchDarkly();
+  const requestDeploymentBackup = useRequestDeploymentBackup();
+  const requestBigBrainBackup = useBBMutation({
     path: `/deployments/{deployment_id}/request_cloud_backup`,
     pathParams: {
       deployment_id: deploymentId?.toString() || "",
@@ -76,6 +163,10 @@ export function useRequestCloudBackup(
     },
     successToast: "Started a new backup.",
   });
+  return (args: RequestCloudBackupArgs) =>
+    deploymentCloudBackups && deploymentId !== undefined
+      ? requestDeploymentBackup(args)
+      : requestBigBrainBackup(args);
 }
 
 export function useDeleteCloudBackup(
@@ -113,7 +204,9 @@ export function useCancelCloudBackup(
 }
 
 export function useConfigurePeriodicBackup(deploymentId?: number) {
-  return useBBMutation({
+  const { deploymentBackupSchedule } = useLaunchDarkly();
+  const updateDeploymentSchedule = useUpdateDeploymentBackupSchedule();
+  const configureBigBrainSchedule = useBBMutation({
     path: `/deployments/{deployment_id}/configure_periodic_backup`,
     pathParams: {
       deployment_id: deploymentId?.toString() || "",
@@ -123,10 +216,16 @@ export function useConfigurePeriodicBackup(deploymentId?: number) {
       deployment_id: deploymentId?.toString() || "",
     },
   });
+  return (args: ConfigurePeriodicBackupArgs) =>
+    deploymentBackupSchedule && deploymentId !== undefined
+      ? updateDeploymentSchedule(args)
+      : configureBigBrainSchedule(args);
 }
 
 export function useDisablePeriodicBackup(deploymentId?: number) {
-  return useBBMutation({
+  const { deploymentBackupSchedule } = useLaunchDarkly();
+  const updateDeploymentSchedule = useUpdateDeploymentBackupSchedule();
+  const disableBigBrainSchedule = useBBMutation({
     path: `/deployments/{deployment_id}/disable_periodic_backup`,
     pathParams: {
       deployment_id: deploymentId?.toString() || "",
@@ -137,17 +236,29 @@ export function useDisablePeriodicBackup(deploymentId?: number) {
     },
     successToast: "Automatic backups are now disabled.",
   });
+  return () =>
+    deploymentBackupSchedule && deploymentId !== undefined
+      ? updateDeploymentSchedule()
+      : disableBigBrainSchedule();
 }
 
-export function useGetPeriodicBackupConfig(deploymentId?: number) {
+export function useGetPeriodicBackupConfig(
+  deploymentId?: number,
+): PeriodicBackupConfig | null | undefined {
+  const { deploymentBackupSchedule } = useLaunchDarkly();
+  const readFromDeployment =
+    deploymentBackupSchedule && deploymentId !== undefined;
+  const { data: schedule } = useGetDeploymentBackupSchedule(readFromDeployment);
   const { data } = useBBQuery({
     path: `/deployments/{deployment_id}/get_periodic_backup_config`,
     pathParams: {
-      deployment_id: deploymentId?.toString() || "",
+      deployment_id: readFromDeployment ? "" : deploymentId?.toString() || "",
     },
     swrOptions: { refreshInterval: 5000 },
   });
-  return data;
+  return readFromDeployment
+    ? schedule && { ...schedule, sourceDeploymentId: deploymentId }
+    : data;
 }
 
 export function useRestoreFromCloudBackup(deploymentId?: number) {

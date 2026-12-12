@@ -38,9 +38,10 @@ import { Tooltip } from "@ui/Tooltip";
 import { SegmentedControl } from "@ui/SegmentedControl";
 import { cn } from "@ui/cn";
 import cloneDeep from "lodash/cloneDeep";
+import { detectKind } from "@common/features/settings/lib/detectKind";
 import { formatEnvValueForDotfile } from "./formatEnvValueForDotfile";
 
-// Copied in place of a secret's value, which the dashboard never receives.
+// Stands for a secret's value in .env text, as in `npx convex env list`.
 const SECRET_ENV_VAR_PLACEHOLDER = "[Secret omitted]";
 
 export const ENVIRONMENT_VARIABLES_ROW_CLASSES =
@@ -70,6 +71,8 @@ export type BaseEnvironmentVariable = {
 };
 
 const ERROR_SECRET_NEEDS_NEW_VALUE = "Enter a new value for this secret.";
+const WARNING_CONFIG_LOOKS_LIKE_SECRET =
+  "This looks like a credential. Config values are visible to everyone with access to this deployment.";
 
 // Formik keeps touched state by index, so removing edits must remove their
 // touched entries too, or the next edits inherit them.
@@ -540,15 +543,28 @@ export function defaultValidateNameUniqueness<
 // Adapted from https://github.com/motdotla/dotenv/blob/cf4c56957974efb7238ecaba6f16e0afa895c194/lib/main.js#L12
 const LINE =
   /(?:^|^)\s*(?:export\s+)?([\w.-]+)(?:\s*=\s*?|:\s+?)(\s*'(?:\\'|[^'])*'|\s*"(?:\\"|[^"])*"|\s*`(?:\\`|[^`])*`|[^#\r\n]+)?\s*(?:#.*)?(?:$|$)/gm;
-function _parseEnvVars(input: string): Record<string, string> {
-  const obj: Record<string, string> = {};
+type ParsedEnvVar = {
+  name: string;
+  value: string;
+  // Where the variable's match starts in the text.
+  index: number;
+  // Where its value, quotes included, starts and ends in the text. A quoted
+  // value can span lines.
+  valueStart: number;
+  valueEnd: number;
+};
 
-  // Convert line breaks to same format
-  const lines = input.replace(/\r\n?/gm, "\n");
+// Each variable of .env text whose line breaks are "\n".
+function _parseEnvVars(lines: string): Array<ParsedEnvVar> {
+  const variables: Array<ParsedEnvVar> = [];
 
   let match = LINE.exec(lines);
   while (match !== null) {
     const key = match[1];
+    // The value group starts right after the first "=" or ":", since neither
+    // can appear in a key or before it.
+    const valueStart = match.index + match[0].search(/[=:]/) + 1;
+    const valueEnd = valueStart + (match[2]?.length ?? 0);
 
     // Default undefined or null to empty string
     let value = match[2] || "";
@@ -568,26 +584,63 @@ function _parseEnvVars(input: string): Record<string, string> {
       value = value.replace(/\\r/g, "\r");
     }
 
-    // Add to object
-    obj[key] = value;
+    variables.push({
+      name: key,
+      value,
+      index: match.index,
+      valueStart,
+      valueEnd,
+    });
     match = LINE.exec(lines);
   }
 
-  return obj;
+  return variables;
 }
 
+// A secret as "Copy All" and `npx convex env list` write it: a comment, so
+// that the text is a valid .env file that holds no fake value.
+const COMMENTED_SECRET =
+  /^[ \t]*#[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*\[Secret omitted\][ \t]*$/gm;
+
+/**
+ * Parses pasted .env text. A secret exported without its value, as a comment,
+ * becomes a secret with an empty value for the person to fill in.
+ */
 export function parseEnvVars(
   input: string,
 ): Array<BaseEnvironmentVariable> | null {
-  const parsedEnvVars = _parseEnvVars(input);
-  // Ignore if the pasted string does not match an environment variable string
-  if (Object.keys(parsedEnvVars).length === 0) {
+  const lines = input.replace(/\r\n?/gm, "\n");
+  const parsed = _parseEnvVars(lines);
+  // A line inside a quoted multiline value is part of that value, even when
+  // it reads like a commented secret.
+  const secrets = [...lines.matchAll(COMMENTED_SECRET)]
+    .filter(
+      (match) =>
+        !parsed.some(
+          ({ valueStart, valueEnd }) =>
+            valueStart <= match.index && match.index < valueEnd,
+        ),
+    )
+    .map((match) => ({
+      name: match[1],
+      value: "",
+      secret: true,
+      index: match.index,
+    }));
+  const variables = [
+    ...parsed.map(({ name, value, index }) => ({ name, value, index })),
+    ...secrets,
+  ].sort((a, b) => a.index - b.index);
+  if (variables.length === 0) {
     return null;
   }
-  return Object.entries(parsedEnvVars).map(([name, value]) => ({
-    name,
-    value,
-  }));
+  // A name set more than once keeps the place of its first line and the
+  // value of its last, as in a .env file.
+  const byName = new Map<string, BaseEnvironmentVariable>();
+  for (const { index: _, ...variable } of variables) {
+    byName.set(variable.name, variable);
+  }
+  return [...byName.values()];
 }
 
 function DisplayEnvVar<T extends BaseEnvironmentVariable>({
@@ -837,6 +890,10 @@ function EditEnvVarForm<T extends BaseEnvironmentVariable>({
   const { value } = envVar;
   const formKey = `editedVars[${editIndex}].newEnvVar`;
   const wasSecret = oldEnvVar.secret === true;
+  const { onValueSettled, onKindChosen } = useKindAutoPick(
+    formKey,
+    supportsSecrets,
+  );
 
   return (
     <div className="animate-fadeInFromLoading">
@@ -877,9 +934,13 @@ function EditEnvVarForm<T extends BaseEnvironmentVariable>({
             id={valueId}
             placeholder={wasSecret ? "Enter a new value" : undefined}
             autoFocus={wasSecret}
+            onSettled={onValueSettled}
+            variableFormKey={supportsSecrets ? formKey : undefined}
           />
         </label>
-        {supportsSecrets && <EnvVarKindSwitch formKey={formKey} />}
+        {supportsSecrets && (
+          <EnvVarKindSwitch formKey={formKey} onChoose={onKindChosen} />
+        )}
         <Button
           type="button"
           variant="neutral"
@@ -993,7 +1054,10 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
             oldEnvVar: environmentVariable,
             newEnvVar: environmentVariable.secret
               ? { ...cloneDeep(environmentVariable), value: "" }
-              : cloneDeep(environmentVariable),
+              : withDetectedKind(
+                  cloneDeep(environmentVariable),
+                  supportsSecrets,
+                ),
           },
         ]);
       }}
@@ -1006,6 +1070,14 @@ function EnvironmentVariableListItem<T extends BaseEnvironmentVariable>({
       renderDisplayExtra={renderDisplayExtra}
     />
   );
+}
+
+// A counter rather than crypto.randomUUID(), which exists only in secure
+// contexts, and a self-hosted dashboard can be served over plain HTTP.
+let lastNewVarRowId = 0;
+function nextNewVarRowId() {
+  lastNewVarRowId += 1;
+  return lastNewVarRowId;
 }
 
 function NewEnvVars<T extends BaseEnvironmentVariable>({
@@ -1032,12 +1104,25 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
     formState.values.newVars.length > 0 ||
     formState.values.deletedVars.length > 0;
 
+  // React keys for the rows of `newVars`, kept in step with it by the
+  // handlers below. Keying by index would give a row's component state, such
+  // as whether its kind was chosen with the switch, to the row that takes its
+  // place when one is removed.
+  const rowIds = useRef<number[]>([]);
+  if (rowIds.current.length !== formState.values.newVars.length) {
+    // The list was replaced from outside: initial values, or the reset after
+    // saving.
+    rowIds.current = formState.values.newVars.map(nextNewVarRowId);
+  }
+
   const handlePaste = (
     index: number,
     envVars: Array<BaseEnvironmentVariable>,
   ) => {
-    const pastedVars = envVars.map(({ name, value }) =>
-      initEnvVar({ name, value }),
+    const pastedVars = envVars.map(({ name, value, secret }) =>
+      secret && supportsSecrets
+        ? { ...initEnvVar({ name, value }), secret }
+        : withDetectedKind(initEnvVar({ name, value }), supportsSecrets),
     );
     const { newVars } = formState.values;
     const previousTouched = formState.touched.newVars;
@@ -1053,6 +1138,10 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
       .map((_, rowIndex) => rowIndex)
       .filter((rowIndex) => rowIndex !== index || keepTarget);
 
+    rowIds.current = [
+      ...keptIndices.map((rowIndex) => rowIds.current[rowIndex]),
+      ...pastedVars.map(nextNewVarRowId),
+    ];
     void formState.setFieldValue("newVars", [
       ...keptIndices.map((rowIndex) => newVars[rowIndex]),
       ...pastedVars,
@@ -1073,7 +1162,7 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
           <div className="divide-y divide-border-transparent border-t">
             {formState.values.newVars.map((envVar, index) => (
               <NewEnvVar
-                key={index}
+                key={rowIds.current[index]}
                 newVarIndex={index}
                 envVar={envVar}
                 supportsSecrets={supportsSecrets}
@@ -1082,6 +1171,9 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
                     ...formState.values.newVars.slice(0, index),
                     ...formState.values.newVars.slice(index + 1),
                   ];
+                  rowIds.current = rowIds.current.filter(
+                    (_, rowIndex) => rowIndex !== index,
+                  );
                   void formState.setFieldValue("newVars", newVars);
 
                   // https://github.com/jaredpalmer/formik/issues/2059#issuecomment-612733378
@@ -1110,6 +1202,7 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
             type="button"
             variant="neutral"
             onClick={() => {
+              rowIds.current = [...rowIds.current, nextNewVarRowId()];
               void formState.setFieldValue("newVars", [
                 ...formState.values.newVars,
                 initEnvVar({ name: "", value: "" }),
@@ -1134,16 +1227,22 @@ function NewEnvVars<T extends BaseEnvironmentVariable>({
               onClick={async () => {
                 const formattedEnvVars = existingEnvVars.map(
                   ({ name, value, secret }) => {
-                    const { formatted, warning } = formatEnvValueForDotfile(
-                      secret ? SECRET_ENV_VAR_PLACEHOLDER : value,
-                    );
-                    return { name, formatted, warning };
+                    if (secret) {
+                      // A comment, so that the copied text is a valid .env
+                      // file that holds no fake value.
+                      return {
+                        name,
+                        line: `# ${name}=${SECRET_ENV_VAR_PLACEHOLDER}`,
+                        warning: undefined,
+                      };
+                    }
+                    const { formatted, warning } =
+                      formatEnvValueForDotfile(value);
+                    return { name, line: `${name}=${formatted}`, warning };
                   },
                 );
                 await copyTextToClipboard(
-                  formattedEnvVars
-                    .map(({ name, formatted }) => `${name}=${formatted}`)
-                    .join("\n"),
+                  formattedEnvVars.map(({ line }) => line).join("\n"),
                 );
 
                 const warnings = formattedEnvVars.flatMap(
@@ -1226,6 +1325,10 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
   const valueId = useId();
   const { value } = envVar;
   const formKey = `newVars[${newVarIndex}]`;
+  const { onValueSettled, onKindChosen } = useKindAutoPick(
+    formKey,
+    supportsSecrets,
+  );
 
   return (
     <div className={rowClasses(supportsSecrets)}>
@@ -1251,7 +1354,12 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
 
       <label htmlFor={valueId} className="flex min-w-0 flex-col gap-1">
         <div>
-          <EnvVarValueInput formKey={`${formKey}.value`} id={valueId} />
+          <EnvVarValueInput
+            formKey={`${formKey}.value`}
+            id={valueId}
+            onSettled={onValueSettled}
+            variableFormKey={supportsSecrets ? formKey : undefined}
+          />
           {value.length > 1 && value.startsWith('"') && value.endsWith('"') && (
             <Callout>
               Environment variables usually shouldn't be surrounded by quotes.
@@ -1261,7 +1369,9 @@ function NewEnvVar<T extends BaseEnvironmentVariable>({
           )}
         </div>
       </label>
-      {supportsSecrets && <EnvVarKindSwitch formKey={formKey} />}
+      {supportsSecrets && (
+        <EnvVarKindSwitch formKey={formKey} onChoose={onKindChosen} />
+      )}
 
       <Button
         tip="Remove"
@@ -1426,10 +1536,65 @@ function EnvVarTypeDisplay({ secret }: { secret: boolean | undefined }) {
   );
 }
 
+// The `secret` field for a variable whose value is clearly one kind:
+// undefined, which is undecided, when it is neither.
+function detectedSecretField(envVar: BaseEnvironmentVariable) {
+  const kind = detectKind(envVar);
+  return kind === "unknown" ? undefined : kind === "secret";
+}
+
+// A variable whose kind is undecided takes the kind its value clearly has.
+function withDetectedKind<T extends BaseEnvironmentVariable>(
+  envVar: T,
+  supportsSecrets: boolean,
+): T {
+  if (!supportsSecrets || envVar.secret !== undefined) {
+    return envVar;
+  }
+  const secret = detectedSecretField(envVar);
+  return secret === undefined ? envVar : { ...envVar, secret };
+}
+
+// Picks the kind of the variable at `formKey` when the value typed or pasted
+// into it is clearly secret or clearly config. A kind chosen with the switch,
+// or already saved, is left alone.
+function useKindAutoPick(formKey: string, supportsSecrets: boolean) {
+  const formState = useFormikContext();
+  const chosenWithSwitch = useRef(false);
+  const autoPicked = useRef(false);
+  const secret = getIn(formState.values, `${formKey}.secret`) as
+    | boolean
+    | undefined;
+
+  return {
+    onValueSettled: (value: string) => {
+      if (!supportsSecrets || chosenWithSwitch.current) {
+        return;
+      }
+      if (secret !== undefined && !autoPicked.current) {
+        return;
+      }
+      const name = getIn(formState.values, `${formKey}.name`) as string;
+      const detected = detectedSecretField({ name, value });
+      autoPicked.current = detected !== undefined;
+      void formState.setFieldValue(`${formKey}.secret`, detected);
+    },
+    onKindChosen: () => {
+      chosenWithSwitch.current = true;
+    },
+  };
+}
+
 // Sets `secret` on the variable at `formKey`. Nothing is selected while it
 // is undefined, and saving then reports ERROR_KIND_UNDECIDED on the switch
 // through the browser's form validation.
-function EnvVarKindSwitch({ formKey }: { formKey: string }) {
+function EnvVarKindSwitch({
+  formKey,
+  onChoose,
+}: {
+  formKey: string;
+  onChoose: () => void;
+}) {
   const formState = useFormikContext();
   const secret = getIn(formState.values, `${formKey}.secret`) as
     | boolean
@@ -1459,9 +1624,13 @@ function EnvVarKindSwitch({ formKey }: { formKey: string }) {
           // Matches the height of the name and value inputs beside it.
           className="h-full"
           value={secret === undefined ? null : secret ? "secret" : "config"}
-          onChange={(kind) =>
-            void formState.setFieldValue(`${formKey}.secret`, kind === "secret")
-          }
+          onChange={(kind) => {
+            onChoose();
+            void formState.setFieldValue(
+              `${formKey}.secret`,
+              kind === "secret",
+            );
+          }}
           options={[
             {
               value: "config",
@@ -1487,11 +1656,21 @@ function EnvVarValueInput({
   id,
   autoFocus = false,
   placeholder,
+  onSettled,
+  variableFormKey,
 }: {
   formKey: string;
   id: string;
   autoFocus?: boolean;
   placeholder?: string;
+  /** Called with the value once it is pasted or the field loses focus. */
+  onSettled?: (value: string) => void;
+  /**
+   * The form key of the variable this value belongs to, when it can be a
+   * secret. The input then warns while the variable is set to Config and
+   * its value looks like a credential.
+   */
+  variableFormKey?: string;
 }) {
   const formState = useFormikContext();
   const error = (formState.errors as Record<string, string>)[formKey];
@@ -1504,6 +1683,30 @@ function EnvVarValueInput({
   const hasReturnCharacter = value.includes("\n");
   const emptyStringWarning =
     touched && value === "" ? "This value is an empty string." : "";
+  // Pasting `NAME=[Secret omitted]` (the uncommented form) keeps the text as
+  // the value: unlike the CLI's `env set --from-file`, which skips it, the
+  // form can say what saving it does.
+  const secretPlaceholderWarning =
+    value === SECRET_ENV_VAR_PLACEHOLDER
+      ? `This is the placeholder Convex shows in place of a secret’s value, not the secret itself. Saving sets the value to the literal text “${SECRET_ENV_VAR_PLACEHOLDER}”.`
+      : "";
+
+  // Follows the variable's state rather than the moment Config is chosen, so
+  // that it shows whatever the order: Config chosen before the value is
+  // pasted, a saved Config variable given a new value, or a pasted .env file.
+  // The warning goes one way because the two mistakes cost differently: a
+  // credential set to Config is visible to everyone with access to the
+  // deployment, while config set to Secret only can't be read back, which
+  // someone may want for an internal URL or a numeric code.
+  const credentialWarning =
+    variableFormKey !== undefined &&
+    getIn(formState.values, `${variableFormKey}.secret`) === false &&
+    detectKind({
+      name: getIn(formState.values, `${variableFormKey}.name`) as string,
+      value,
+    }) === "secret"
+      ? WARNING_CONFIG_LOOKS_LIKE_SECRET
+      : "";
 
   // Build whitespace warning message
   let whitespaceWarning = "";
@@ -1553,17 +1756,27 @@ function EnvVarValueInput({
           hint: error,
           hintStyle: "error" as const,
         }
-      : emptyStringWarning
+      : secretPlaceholderWarning
         ? {
-            hint: emptyStringWarning,
+            hint: secretPlaceholderWarning,
             hintStyle: "warning" as const,
           }
-        : whitespaceWarning
+        : credentialWarning
           ? {
-              hint: whitespaceWarning,
+              hint: credentialWarning,
               hintStyle: "warning" as const,
             }
-          : { hint: null, hintStyle: null };
+          : emptyStringWarning
+            ? {
+                hint: emptyStringWarning,
+                hintStyle: "warning" as const,
+              }
+            : whitespaceWarning
+              ? {
+                  hint: whitespaceWarning,
+                  hintStyle: "warning" as const,
+                }
+              : { hint: null, hintStyle: null };
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -1599,6 +1812,15 @@ function EnvVarValueInput({
           )}
           disabled={formState.isSubmitting}
           {...formState.getFieldProps(formKey)}
+          onBlur={(e) => {
+            formState.handleBlur(e);
+            onSettled?.(e.currentTarget.value);
+          }}
+          onPaste={(e) => {
+            // The pasted text reaches the textarea after this event.
+            const textarea = e.currentTarget;
+            setTimeout(() => onSettled?.(textarea.value));
+          }}
           autoComplete="off"
           spellCheck={false}
           autoFocus={autoFocus}

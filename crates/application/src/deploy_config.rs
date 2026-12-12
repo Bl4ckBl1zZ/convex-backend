@@ -199,6 +199,7 @@ use crate::{
     validate_env_var_values,
     Application,
     ApplyConfigArgs,
+    AuditedCommit,
     ConfigMetadataAndSchema,
 };
 
@@ -905,8 +906,8 @@ impl<RT: Runtime> Application<RT> {
 
         let finish_push_write_source = "finish_push";
 
-        let (diff, ts) = self
-            .execute_with_audit_log_events_and_occ_retries_with_timestamp(
+        let (diff, AuditedCommit { ts, .. }) = self
+            .execute_audited_with_occ_retries(
                 identity.clone(),
                 request_context.request_metadata.clone(),
                 finish_push_write_source,
@@ -1287,7 +1288,18 @@ fn validate_env_var_declarations(
 ) -> anyhow::Result<()> {
     for (path, evaluated) in evaluated_components {
         for (name, env_var_validator) in &evaluated.definition.env_vars {
-            if !env_var_validator.validator.is_string_like_validator() {
+            let validator = &env_var_validator.validator;
+            if path.is_root() && matches!(validator, Validator::Function(_)) {
+                anyhow::bail!(ErrorMetadata::bad_request(
+                    "InvalidEnvVarDeclaration",
+                    format!(
+                        "Env var `{name}` on the app is declared with `v.function()`. Only \
+                         components can use `v.function()`."
+                    ),
+                ));
+            }
+            if !validator.is_string_like_validator() && !matches!(validator, Validator::Function(_))
+            {
                 let component_label = if path.is_root() {
                     "the app".to_string()
                 } else {
@@ -1298,7 +1310,7 @@ fn validate_env_var_declarations(
                     format!(
                         "Env var `{name}` on {component_label} has a non-string validator. \
                          Component env vars must be declared with `v.string()`, \
-                         `v.literal(\"...\")`, or a union of those."
+                         `v.literal(\"...\")`, a union of those, or `v.function()`."
                     ),
                 ));
             }

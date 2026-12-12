@@ -260,10 +260,10 @@ use model::{
         DeploymentAuditLogModel,
     },
     environment_variables::{
+        detection::detect_visibility,
         types::{
             EnvVarVisibility,
             EnvironmentVariable,
-            SECRET_ENV_VAR_PLACEHOLDER,
         },
         EnvironmentVariablesModel,
     },
@@ -450,6 +450,7 @@ pub mod deployment_state;
 mod execute_query_timestamp;
 mod exports;
 pub mod function_log;
+pub mod integration_runtime_jwt;
 pub mod integrations;
 pub mod log_visibility;
 mod metrics;
@@ -475,6 +476,11 @@ use crate::{
     },
     worker_handles::WorkerHandles,
 };
+
+pub struct AuditedCommit {
+    pub ts: Timestamp,
+    pub occ_retry_stats: OccRetryStats,
+}
 
 pub struct ConfigMetadataAndSchema {
     pub config_metadata: ConfigMetadata,
@@ -581,10 +587,71 @@ pub enum EnvVarChange {
     Unset(EnvVarName),
     Set {
         variable: EnvironmentVariable,
-        /// `None` keeps the visibility of the variable being replaced, and
-        /// leaves the visibility of a new variable undecided.
+        /// `None` keeps the visibility of the variable being replaced. When
+        /// that variable is new or its visibility is undecided,
+        /// [`detect_visibility`] chooses.
         visibility: Option<EnvVarVisibility>,
     },
+}
+
+/// A variable as it is before or after an [`EnvVarChange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvVarState {
+    /// `None` while the visibility is undecided.
+    pub visibility: Option<EnvVarVisibility>,
+}
+
+/// A variable's visibility and value at one point of an update.
+#[derive(Clone)]
+struct EnvVarSnapshot {
+    visibility: Option<EnvVarVisibility>,
+    value: EnvVarValue,
+    /// Whether [`detect_visibility`] chose `visibility`.
+    detected: bool,
+}
+
+/// What the [`EnvVarChange`]s for one variable did, for the client that
+/// requested them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnvVarChangeOutcome {
+    pub name: EnvVarName,
+    /// `None` when the variable didn't exist before the update.
+    pub before: Option<EnvVarState>,
+    /// `None` when the variable doesn't exist after the update.
+    pub after: Option<EnvVarState>,
+    /// Whether the stored value differs from before the update, so an unset
+    /// followed by a set of the same value leaves it false. `None` when the
+    /// update sets a variable that was a secret and was called with
+    /// [`SecretValueComparison::Skip`].
+    pub value_changed: Option<bool>,
+    /// Whether [`detect_visibility`] chose the visibility the variable has
+    /// after the update.
+    pub detected: bool,
+}
+
+/// Whether [`Application::update_environment_variables`] compares a new value
+/// with the value of a secret it replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretValueComparison {
+    /// Report `value_changed` for secrets too, and leave a secret set to its
+    /// current value untouched. Only for updates that are committed: a wrong
+    /// guess of the secret's value then replaces it, so a caller can't repeat
+    /// the comparison to test guesses, and a right one tells the caller
+    /// nothing it didn't know.
+    Compare,
+    /// Don't compare a new value with a secret's, report `value_changed` as
+    /// `None` for it, and replace it even when the value is the same. For dry
+    /// runs, which a caller could repeat to test guesses, either from the
+    /// result or from the update's timing.
+    Skip,
+}
+
+#[derive(Debug)]
+pub struct EnvVarUpdate {
+    pub audit_events: Vec<DeploymentAuditLogEvent>,
+    /// One outcome per variable the changes name, in the order of the
+    /// first change to each.
+    pub outcomes: Vec<EnvVarChangeOutcome>,
 }
 
 impl EnvVarChange {
@@ -776,6 +843,9 @@ impl<RT: Runtime> Application<RT> {
         deleted_tablet_receiver: tokio::sync::mpsc::Receiver<TabletId>,
         oidc_http_client: CachedHttpClient,
         ai_gateway_jwt_minter: Option<Arc<dyn ai_gateway_jwt::AiGatewayJwtMinter>>,
+        integration_runtime_jwt_minter: Option<
+            Arc<dyn integration_runtime_jwt::IntegrationRuntimeJwtMinter>,
+        >,
         source_map_cache: SourceMapCache<RT>,
     ) -> anyhow::Result<Self> {
         // Wrap the usage logger so usage is recorded for enforcement before
@@ -915,6 +985,7 @@ impl<RT: Runtime> Application<RT> {
             default_system_env_vars.clone(),
             cache,
             ai_gateway_jwt_minter,
+            integration_runtime_jwt_minter,
             deployment.clone(),
         ));
         function_runner.set_action_callbacks(runner.clone());
@@ -1086,6 +1157,16 @@ impl<RT: Runtime> Application<RT> {
     ) -> anyhow::Result<String> {
         self.runner
             .sign_deployment_jwt(identity, component, args)
+            .await
+    }
+
+    pub async fn mint_integration_runtime_jwt(
+        &self,
+        identity: &Identity,
+        integration: &str,
+    ) -> anyhow::Result<String> {
+        self.runner
+            .mint_integration_runtime_jwt(identity, integration)
             .await
     }
 
@@ -1945,7 +2026,8 @@ impl<RT: Runtime> Application<RT> {
         &self,
         tx: &mut Transaction<RT>,
         changes: Vec<EnvVarChange>,
-    ) -> anyhow::Result<Vec<DeploymentAuditLogEvent>> {
+        secret_values: SecretValueComparison,
+    ) -> anyhow::Result<EnvVarUpdate> {
         let app_def = BootstrapComponentsModel::new(tx)
             .load_definition_metadata(ComponentDefinitionId::Root)
             .await?;
@@ -1977,51 +2059,41 @@ impl<RT: Runtime> Application<RT> {
             }
         }
 
-        // A client that lists the variables and writes them back sends the
-        // placeholder it was served for each secret. Those secrets keep
-        // their value.
-        let mut model = EnvironmentVariablesModel::new(tx);
-        let mut retained_changes = Vec::with_capacity(changes.len());
-        for change in changes {
-            if let EnvVarChange::Set {
-                variable,
-                visibility,
-            } = &change
-                && variable.value().as_ref() == SECRET_ENV_VAR_PLACEHOLDER
+        // Two sets of one variable leave its final value ambiguous, so only
+        // one is allowed. An unset and a set of the same variable are allowed:
+        // unsets come first, which lets a request swap two variables' names.
+        let mut set_vars: BTreeMap<EnvVarName, EnvVarValue> = BTreeMap::new();
+        for change in &changes {
+            if let EnvVarChange::Set { variable, .. } = change
+                && set_vars
+                    .insert(variable.name().clone(), variable.value().clone())
+                    .is_some()
             {
-                let keeps_secret = match visibility {
-                    Some(EnvVarVisibility::Secret) | None => {
-                        model.is_secret(variable.name()).await?
-                    },
-                    Some(EnvVarVisibility::Config) => false,
-                };
-                anyhow::ensure!(
-                    keeps_secret,
-                    ErrorMetadata::bad_request(
-                        "EnvironmentVariableValueIsPlaceholder",
-                        format!(
-                            "{SECRET_ENV_VAR_PLACEHOLDER} stands for the hidden value of a \
-                             secret, so {} can't be set to it. Provide the real value.",
-                            variable.name()
-                        ),
+                anyhow::bail!(ErrorMetadata::bad_request(
+                    "DuplicateEnvironmentVariable",
+                    format!(
+                        "Environment variable {} is set more than once in the same update.",
+                        variable.name()
                     )
-                );
-                continue;
+                ));
             }
-            retained_changes.push(change);
         }
-        let changes = retained_changes;
-
-        let set_vars: BTreeMap<EnvVarName, EnvVarValue> = changes
-            .iter()
-            .filter_map(|c| match c {
-                EnvVarChange::Set { variable, .. } => {
-                    Some((variable.name().clone(), variable.value().clone()))
-                },
-                EnvVarChange::Unset(_) => None,
-            })
-            .collect();
         validate_env_var_values(&set_vars, &app_def.env_vars)?;
+
+        // The variable as it was before the first change to it and as it is
+        // after the last, by name, in the order of the first change to each.
+        let mut touched: Vec<(EnvVarName, Option<EnvVarSnapshot>, Option<EnvVarSnapshot>)> = vec![];
+        let mut touched_index: BTreeMap<EnvVarName, usize> = BTreeMap::new();
+        let mut record =
+            |name: &EnvVarName, before: Option<EnvVarSnapshot>, after: Option<EnvVarSnapshot>| {
+                match touched_index.get(name) {
+                    Some(&i) => touched[i].2 = after,
+                    None => {
+                        touched_index.insert(name.clone(), touched.len());
+                        touched.push((name.clone(), before, after));
+                    },
+                }
+            };
 
         let mut audit_events = vec![];
 
@@ -2033,27 +2105,84 @@ impl<RT: Runtime> Application<RT> {
                     visibility,
                 } => {
                     let name = variable.name().clone();
-                    let existing = model.delete(&name).await?;
-                    if existing.is_some() {
-                        audit_events.push(DeploymentAuditLogEvent::UpdateEnvironmentVariable {
-                            name: name.clone(),
-                        });
-                    } else {
-                        audit_events.push(DeploymentAuditLogEvent::CreateEnvironmentVariable {
-                            name: name.clone(),
-                        });
+                    let value = variable.value().clone();
+                    let existing = model.get_persisted(&name).await?;
+                    let before = existing.as_ref().map(|existing| EnvVarSnapshot {
+                        visibility: existing.visibility,
+                        value: existing.variable.value().clone(),
+                        detected: false,
+                    });
+                    let value_changed = match &existing {
+                        None => true,
+                        // Taking the same path whatever the value keeps a dry
+                        // run's timing from confirming a guess of the secret.
+                        Some(existing)
+                            if secret_values == SecretValueComparison::Skip
+                                && existing.visibility == Some(EnvVarVisibility::Secret) =>
+                        {
+                            true
+                        },
+                        Some(existing) => existing.variable.value() != &value,
+                    };
+                    let previous_visibility = existing.map(|existing| existing.visibility);
+                    let chosen = visibility.or(previous_visibility.flatten());
+                    let detected = match chosen {
+                        Some(_) => None,
+                        None => detect_visibility(&variable),
+                    };
+                    // Clients that write back every variable they listed
+                    // (`env set --from-file`) would otherwise recreate the
+                    // unchanged ones and log an update for each.
+                    if !value_changed && previous_visibility == Some(chosen.or(detected)) {
+                        record(&name, before.clone(), before);
+                        continue;
                     }
-                    let visibility =
-                        visibility.or(existing.and_then(|existing| existing.visibility));
-                    model
-                        .create_with_visibility(variable, visibility, &self.system_env_var_names)
-                        .await?;
+                    model.delete(&name).await?;
+                    let visibility = model
+                        .create_with_visibility(
+                            variable,
+                            chosen.or(detected),
+                            &self.system_env_var_names,
+                        )
+                        .await?
+                        .visibility;
+                    audit_events.push(match previous_visibility {
+                        Some(previous_visibility) => {
+                            DeploymentAuditLogEvent::UpdateEnvironmentVariable {
+                                name: name.clone(),
+                                visibility: Some(visibility),
+                                previous_visibility: Some(previous_visibility),
+                            }
+                        },
+                        None => DeploymentAuditLogEvent::CreateEnvironmentVariable {
+                            name: name.clone(),
+                            visibility: Some(visibility),
+                        },
+                    });
+                    record(
+                        &name,
+                        before,
+                        Some(EnvVarSnapshot {
+                            visibility,
+                            value,
+                            detected: detected.is_some(),
+                        }),
+                    );
                 },
                 EnvVarChange::Unset(name) => {
-                    if let Some(_existing) = model.delete(&name).await? {
-                        audit_events
-                            .push(DeploymentAuditLogEvent::DeleteEnvironmentVariable { name });
-                    };
+                    let existing = model.delete(&name).await?;
+                    if let Some(existing) = &existing {
+                        audit_events.push(DeploymentAuditLogEvent::DeleteEnvironmentVariable {
+                            name: name.clone(),
+                            visibility: Some(existing.visibility),
+                        });
+                    }
+                    let before = existing.map(|existing| EnvVarSnapshot {
+                        visibility: existing.visibility,
+                        value: existing.variable.value().clone(),
+                        detected: false,
+                    });
+                    record(&name, before, None);
                 },
             }
         }
@@ -2069,7 +2198,35 @@ impl<RT: Runtime> Application<RT> {
 
         Self::reevaluate_existing_auth_config(self.runner().clone(), tx).await?;
 
-        Ok(audit_events)
+        let outcomes = touched
+            .into_iter()
+            .map(|(name, before, after)| EnvVarChangeOutcome {
+                value_changed: match (&before, &after) {
+                    (Some(before), Some(_))
+                        if secret_values == SecretValueComparison::Skip
+                            && before.visibility == Some(EnvVarVisibility::Secret) =>
+                    {
+                        None
+                    },
+                    _ => {
+                        Some(before.as_ref().map(|s| &s.value) != after.as_ref().map(|s| &s.value))
+                    },
+                },
+                detected: after.as_ref().is_some_and(|s| s.detected),
+                before: before.map(|s| EnvVarState {
+                    visibility: s.visibility,
+                }),
+                after: after.map(|s| EnvVarState {
+                    visibility: s.visibility,
+                }),
+                name,
+            })
+            .collect();
+
+        Ok(EnvVarUpdate {
+            audit_events,
+            outcomes,
+        })
     }
 
     pub async fn create_environment_variables(
@@ -2101,18 +2258,17 @@ impl<RT: Runtime> Application<RT> {
             total_size <= *ENV_VAR_TOTAL_SIZE_LIMIT,
             env_var_total_size_limit_met(total_size),
         );
-        for environment_variable in environment_variables.clone() {
-            self.create_one_environment_variable(tx, environment_variable)
+        let mut audit_events = Vec::with_capacity(environment_variables.len());
+        for environment_variable in environment_variables {
+            let name = environment_variable.name().to_owned();
+            let visibility = self
+                .create_one_environment_variable(tx, environment_variable)
                 .await?;
+            audit_events.push(DeploymentAuditLogEvent::CreateEnvironmentVariable {
+                name,
+                visibility: Some(visibility),
+            });
         }
-        let audit_events = environment_variables
-            .into_iter()
-            .map(
-                |env_variable| DeploymentAuditLogEvent::CreateEnvironmentVariable {
-                    name: env_variable.name().to_owned(),
-                },
-            )
-            .collect();
         Ok(audit_events)
     }
 
@@ -2120,7 +2276,7 @@ impl<RT: Runtime> Application<RT> {
         &self,
         tx: &mut Transaction<RT>,
         environment_variable: EnvironmentVariable,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<EnvVarVisibility>> {
         let mut env_var_model = EnvironmentVariablesModel::new(tx);
         if env_var_model
             .get(environment_variable.name())
@@ -2129,10 +2285,10 @@ impl<RT: Runtime> Application<RT> {
         {
             anyhow::bail!(env_var_name_not_unique(None));
         }
-        env_var_model
-            .create(environment_variable, &self.system_env_var_names)
-            .await?;
-        Ok(())
+        Ok(env_var_model
+            .create_with_visibility(environment_variable, None, &self.system_env_var_names)
+            .await?
+            .visibility)
     }
 
     pub async fn set_initial_environment_variables(
@@ -2196,8 +2352,11 @@ impl<RT: Runtime> Application<RT> {
             ));
         };
         let name = env_var.name().to_owned();
-        model.delete(&name).await?;
-        Ok(DeploymentAuditLogEvent::DeleteEnvironmentVariable { name })
+        let visibility = model
+            .delete(&name)
+            .await?
+            .map(|existing| existing.visibility);
+        Ok(DeploymentAuditLogEvent::DeleteEnvironmentVariable { name, visibility })
     }
 
     pub async fn set_canonical_url(
@@ -2408,13 +2567,15 @@ impl<RT: Runtime> Application<RT> {
         apply_config_args: ApplyConfigArgs,
     ) -> anyhow::Result<(ConfigMetadataAndSchema, OccRetryStats)> {
         let runner = self.runner.clone();
-        self.execute_with_audit_log_events_and_occ_retries_reporting_stats(
+        self.execute_audited_with_occ_retries(
             identity,
             request_metadata,
             "apply_config",
+            MAX_OCC_FAILURES,
             |tx| Self::_apply_config(runner.clone(), tx, apply_config_args.clone()).into(),
         )
         .await
+        .map(|(config, commit)| (config, commit.occ_retry_stats))
     }
 
     #[fastrace::trace]
@@ -2594,17 +2755,16 @@ impl<RT: Runtime> Application<RT> {
                 .all_modules(&app_functions)
                 .cloned()
                 .collect();
-            let app_pkg = self
-                .upload_package(
-                    &app_modules,
+            let app_pkgs = self
+                .upload_source_packages(
+                    app_modules,
                     external_deps_id_and_pkg.clone(),
                     config.node_version,
                     config.node_default_memory_mb,
-                    SourcePackageEnvironment::Combined,
                 )
                 .await?;
             drop(permit);
-            Ok((external_deps_id_and_pkg, app_pkg))
+            Ok((external_deps_id_and_pkg, app_pkgs))
         };
 
         let mut component_pkg_futures = JoinSet::new();
@@ -2618,17 +2778,11 @@ impl<RT: Runtime> Application<RT> {
                 let permit = upload_limit.acquire().await?;
                 // Components share the deployment's Lambda, so their Node actions
                 // run and bill at the app's size.
-                let component_pkg = app
-                    .upload_package(
-                        &component_modules,
-                        None,
-                        None,
-                        node_default_memory_mb,
-                        SourcePackageEnvironment::Combined,
-                    )
+                let component_pkgs = app
+                    .upload_source_packages(component_modules, None, None, node_default_memory_mb)
                     .await?;
                 drop(permit);
-                anyhow::Ok((definition_path, component_pkg))
+                anyhow::Ok((definition_path, component_pkgs))
             };
             component_pkg_futures.spawn("upload_package", component_pkg_future);
         }
@@ -2641,27 +2795,28 @@ impl<RT: Runtime> Application<RT> {
             anyhow::Ok(result)
         };
 
-        let ((external_deps, app_pkg), component_pkgs) =
+        let ((external_deps, app_pkgs), component_pkgs) =
             tokio::try_join!(root_future, component_pkg_future)?;
 
         let mut total_size = PackageSize::default();
         if let Some((_, ref pkg)) = external_deps {
             total_size += pkg.package_size;
         }
-        total_size += app_pkg.package_size;
-        for (_, pkg) in &component_pkgs {
+        for pkg in app_pkgs.iter() {
             total_size += pkg.package_size;
+        }
+        for (_, pkgs) in &component_pkgs {
+            for pkg in pkgs.iter() {
+                total_size += pkg.package_size;
+            }
         }
         total_size.verify_size()?;
 
         let mut component_definition_packages = BTreeMap::new();
-        component_definition_packages.insert(
-            ComponentDefinitionPath::root(),
-            PushSourcePackages::Combined(app_pkg),
-        );
-        for (definition_path, component_pkg) in component_pkgs {
+        component_definition_packages.insert(ComponentDefinitionPath::root(), app_pkgs);
+        for (definition_path, pkgs) in component_pkgs {
             anyhow::ensure!(component_definition_packages
-                .insert(definition_path, PushSourcePackages::Combined(component_pkg))
+                .insert(definition_path, pkgs)
                 .is_none());
         }
 
@@ -2809,6 +2964,41 @@ impl<RT: Runtime> Application<RT> {
             .application_storage
             .snapshot_imports_storage
             .fully_qualified_key(&object_key))
+    }
+
+    async fn upload_source_packages(
+        &self,
+        modules: Vec<ModuleConfig>,
+        external_deps_id_and_pkg: Option<(ExternalDepsPackageId, ExternalDepsPackage)>,
+        node_version: Option<NodeVersion>,
+        node_default_memory_mb: Option<u32>,
+    ) -> anyhow::Result<PushSourcePackages> {
+        let (node_modules, isolate_modules): (Vec<_>, Vec<_>) = modules
+            .into_iter()
+            .partition(|m| m.environment == ModuleEnvironment::Node);
+        let upload_isolate = self.upload_package(
+            &isolate_modules,
+            None,
+            None,
+            None,
+            SourcePackageEnvironment::Isolate,
+        );
+        let upload_node = async {
+            if node_modules.is_empty() {
+                return Ok(None);
+            }
+            self.upload_package(
+                &node_modules,
+                external_deps_id_and_pkg,
+                node_version,
+                node_default_memory_mb,
+                SourcePackageEnvironment::Node,
+            )
+            .await
+            .map(Some)
+        };
+        let (isolate, node) = tokio::try_join!(upload_isolate, upload_node)?;
+        Ok(PushSourcePackages::Split { isolate, node })
     }
 
     #[fastrace::trace]
@@ -3616,15 +3806,24 @@ impl<RT: Runtime> Application<RT> {
             .insert_with_member_override(events.clone(), member_id_override, &request_metadata)
             .await?;
         let ts = database.commit(transaction, write_source).await?;
+        Self::send_audit_logs(log_sender, events, ts)?;
+        Ok(ts)
+    }
+
+    // TODO CX-5139 Remove this when audit logs are being processed in LogManager.
+    fn send_audit_logs(
+        log_sender: &dyn LogSender,
+        events: Vec<DeploymentAuditLogEvent>,
+        ts: Timestamp,
+    ) -> anyhow::Result<()> {
         let logs = events
             .into_iter()
             .map(|event| {
                 DeploymentAuditLogEvent::to_log_event(event, UnixTimestamp::from_nanos(ts.into()))
             })
             .try_collect()?;
-
         log_sender.send_logs(logs);
-        Ok(ts)
+        Ok(())
     }
 
     // TODO CX-5139 Remove this when audit logs are being processed in LogManager.
@@ -3648,6 +3847,8 @@ impl<RT: Runtime> Application<RT> {
         Ok((t, events))
     }
 
+    /// [`Self::execute_audited_with_occ_retries`] with the default OCC retry
+    /// limit, for callers that need only `f`'s result.
     pub async fn execute_with_audit_log_events_and_occ_retries<'a, F, T>(
         &self,
         identity: Identity,
@@ -3663,48 +3864,29 @@ impl<RT: Runtime> Application<RT> {
         )
             -> ShortBoxFuture<'b, 'a, anyhow::Result<(T, Vec<DeploymentAuditLogEvent>)>>,
     {
-        self.execute_with_audit_log_events_and_occ_retries_with_pause_client(
+        self.execute_audited_with_occ_retries(
             identity,
             request_metadata,
             write_source,
+            MAX_OCC_FAILURES,
             f,
         )
         .await
         .map(|(t, _)| t)
     }
 
-    pub async fn execute_with_audit_log_events_and_occ_retries_reporting_stats<'a, F, T>(
-        &self,
-        identity: Identity,
-        request_metadata: RequestMetadata,
-        write_source: impl Into<WriteSource>,
-        f: F,
-    ) -> anyhow::Result<(T, OccRetryStats)>
-    where
-        F: Send + Sync,
-        T: Send + 'static,
-        F: for<'b> Fn(
-            &'b mut Transaction<RT>,
-        )
-            -> ShortBoxFuture<'b, 'a, anyhow::Result<(T, Vec<DeploymentAuditLogEvent>)>>,
-    {
-        self.execute_with_audit_log_events_and_occ_retries_with_pause_client(
-            identity,
-            request_metadata,
-            write_source,
-            f,
-        )
-        .await
-    }
-
-    pub async fn execute_with_audit_log_events_and_occ_retries_with_timestamp<'a, F, T>(
+    /// Runs `f` in a transaction, retrying up to `max_occ_failures` times on
+    /// OCC conflicts, and records the audit log events `f` returns as
+    /// documents in the same transaction. The events reach the log manager
+    /// only after the commit succeeds, stamped with the commit timestamp.
+    pub async fn execute_audited_with_occ_retries<'a, F, T>(
         &self,
         identity: Identity,
         request_metadata: RequestMetadata,
         write_source: impl Into<WriteSource>,
         max_occ_failures: u32,
         f: F,
-    ) -> anyhow::Result<(T, Timestamp)>
+    ) -> anyhow::Result<(T, AuditedCommit)>
     where
         F: Send + Sync,
         T: Send + 'static,
@@ -3713,8 +3895,8 @@ impl<RT: Runtime> Application<RT> {
         )
             -> ShortBoxFuture<'b, 'a, anyhow::Result<(T, Vec<DeploymentAuditLogEvent>)>>,
     {
-        let db = self.database.clone();
-        let (ts, (t, events), _stats) = db
+        let (ts, (t, events), occ_retry_stats) = self
+            .database
             .execute_with_occ_retries(
                 identity,
                 FunctionUsageTracker::new(),
@@ -3726,57 +3908,14 @@ impl<RT: Runtime> Application<RT> {
                 },
             )
             .await?;
-        // Send deployment audit logs
-        let logs = events
-            .into_iter()
-            .map(|event| {
-                DeploymentAuditLogEvent::to_log_event(event, UnixTimestamp::from_nanos(ts.into()))
-            })
-            .try_collect()?;
-
-        self.log_manager_client.send_logs(logs);
-        Ok((t, ts))
-    }
-
-    pub async fn execute_with_audit_log_events_and_occ_retries_with_pause_client<'a, F, T>(
-        &self,
-        identity: Identity,
-        request_metadata: RequestMetadata,
-        write_source: impl Into<WriteSource>,
-        f: F,
-    ) -> anyhow::Result<(T, OccRetryStats)>
-    where
-        F: Send + Sync,
-        T: Send + 'static,
-        F: for<'b> Fn(
-            &'b mut Transaction<RT>,
-        )
-            -> ShortBoxFuture<'b, 'a, anyhow::Result<(T, Vec<DeploymentAuditLogEvent>)>>,
-    {
-        let db = self.database.clone();
-        let (ts, (t, events), stats) = db
-            .execute_with_occ_retries(
-                identity,
-                FunctionUsageTracker::new(),
-                MAX_OCC_FAILURES,
-                write_source,
-                |tx| {
-                    Self::insert_deployment_audit_log_events(tx, &f, request_metadata.clone())
-                        .into()
-                },
-            )
-            .await?;
-        // Send deployment audit logs
-        // TODO CX-5139 Remove this when audit logs are being processed in LogManager.
-        let logs = events
-            .into_iter()
-            .map(|event| {
-                DeploymentAuditLogEvent::to_log_event(event, UnixTimestamp::from_nanos(ts.into()))
-            })
-            .try_collect()?;
-
-        self.log_manager_client.send_logs(logs);
-        Ok((t, stats))
+        Self::send_audit_logs(&self.log_manager_client, events, ts)?;
+        Ok((
+            t,
+            AuditedCommit {
+                ts,
+                occ_retry_stats,
+            },
+        ))
     }
 
     pub async fn execute_with_occ_retries<'a, T, F>(

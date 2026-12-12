@@ -379,10 +379,32 @@ pub static DEFAULT_DOCUMENTS_PAGE_SIZE: LazyLock<u32> =
 pub static DOCUMENTS_IN_MEMORY: LazyLock<usize> =
     LazyLock::new(|| env_config("DOCUMENTS_IN_MEMORY", 512));
 
-/// Number of times to retry on retriable errors (out-of-retention, database
-/// timeout) in TableIterator
+/// Number of times TableIterator retries a page read that falls out of
+/// retention, or that times out once its page size is 1.
 pub static TABLE_ITERATOR_MAX_RETRIES: LazyLock<u32> =
     LazyLock::new(|| env_config("TABLE_ITERATOR_MAX_RETRIES", 1));
+
+/// Initial backoff before TableIterator retries a page read that timed out.
+pub static TABLE_ITERATOR_TIMEOUT_INITIAL_BACKOFF: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_millis(env_config(
+        "TABLE_ITERATOR_TIMEOUT_INITIAL_BACKOFF_MS",
+        1000,
+    ))
+});
+
+/// Maximum backoff before TableIterator retries a page read that timed out.
+pub static TABLE_ITERATOR_TIMEOUT_MAX_BACKOFF: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_millis(env_config(
+        "TABLE_ITERATOR_TIMEOUT_MAX_BACKOFF_MS",
+        30 * 1000,
+    ))
+});
+
+/// Consecutive full pages after which TableIterator doubles a page size that a
+/// timeout shrank. Waiting this long limits a persistently slow stretch of a
+/// table to one timeout per this many pages.
+pub static TABLE_ITERATOR_PAGE_SIZE_GROWTH_FULL_PAGES: LazyLock<u32> =
+    LazyLock::new(|| env_config("TABLE_ITERATOR_PAGE_SIZE_GROWTH_FULL_PAGES", 16));
 
 /// Documents per `by_id` page when the SchemaWorker walks a table.
 pub static SCHEMA_WORKER_PAGE_SIZE: LazyLock<usize> =
@@ -1964,7 +1986,7 @@ pub static HTTP_SERVER_TIMEOUT_DURATION: LazyLock<Duration> =
 /// The limit on the request size to /push_config.
 // Schema and code bundle pushes must be less than this.
 pub static MAX_PUSH_BYTES: LazyLock<usize> =
-    LazyLock::new(|| env_config("MAX_PUSH_BYTES", 200_000_000));
+    LazyLock::new(|| env_config("MAX_PUSH_BYTES", 500_000_000));
 
 /// The limit on the size of push-time messages to and from funrun (analyze and
 /// schema, auth config, and component definition evaluation).
