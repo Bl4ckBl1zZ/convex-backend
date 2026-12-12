@@ -58,6 +58,7 @@ use crate::{
     context_cache::{
         ContextCache,
         ContextReadSet,
+        SavedContextKind,
     },
     environment::udf::{
         astral_future::RecursiveExecutor,
@@ -920,6 +921,7 @@ where
             let v8_scope = isolate_context.scope();
             let context = v8_scope.get_current_context();
             context_cache.save_context(
+                SavedContextKind::DatabaseUdf,
                 CanonicalizedComponentModulePath {
                     component: this.syscall_provider.path().component,
                     module_path: this.syscall_provider.path().udf_path.module().clone(),
@@ -1314,7 +1316,8 @@ where
             component: self.syscall_provider.path().component,
             module_path: self.syscall_provider.path().udf_path.module().clone(),
         };
-        let Some((context, module_map, read_set)) = context_cache.take_reused_context(&module_path)
+        let Some((context, module_map, read_set)) =
+            context_cache.take_reused_context(SavedContextKind::DatabaseUdf, &module_path)
         else {
             return Ok(None);
         };
