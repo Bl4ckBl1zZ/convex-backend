@@ -34,6 +34,7 @@ use value::{
     codegen_convex_serialization,
     obj,
     remove_int64,
+    remove_nullable_object,
     remove_nullable_string,
     remove_object,
     remove_string,
@@ -53,6 +54,7 @@ use super::integration_config::{
 use crate::{
     auth::types::AuthDiff,
     backend_state::types::OldBackendState,
+    backup_schedule::BackupSchedule,
     components::config::{
         ComponentDiff,
         SerializedComponentDiff,
@@ -63,7 +65,10 @@ use crate::{
         SerializedDeveloperIndexConfig,
         SerializedNamedDeveloperIndexConfig,
     },
-    environment_variables::types::EnvVarName,
+    environment_variables::types::{
+        EnvVarName,
+        EnvVarVisibility,
+    },
     snapshot_imports::types::{
         ImportFormat,
         ImportMode,
@@ -77,6 +82,31 @@ use crate::{
 };
 
 pub const DEPLOYMENT_AUDIT_LOG_TABLE: TableName = TableName::const_new("_deployment_audit_log");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupScheduleConfig {
+    pub cronspec: String,
+    pub expiration_delta_seconds: i64,
+    pub include_storage: bool,
+}
+
+impl From<&BackupSchedule> for BackupScheduleConfig {
+    fn from(schedule: &BackupSchedule) -> Self {
+        Self {
+            cronspec: schedule.cronspec.clone(),
+            expiration_delta_seconds: schedule.expiration_delta_seconds,
+            include_storage: schedule.include_storage,
+        }
+    }
+}
+
+impl TryFrom<ConvexObject> for BackupScheduleConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(object: ConvexObject) -> anyhow::Result<Self> {
+        value::serde::from_object(object)
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct IntegrationAuditMetadata {
@@ -132,6 +162,40 @@ impl From<IndexDiff> for AuditLogIndexDiff {
     }
 }
 
+/// An environment variable's visibility as an event records it, in the
+/// `secret` and `previous_secret` fields of its metadata. `None` for events
+/// written before visibility was recorded, which have neither field;
+/// `Some(None)` for an undecided variable, recorded as `null`.
+pub type RecordedVisibility = Option<Option<EnvVarVisibility>>;
+
+fn insert_visibility(
+    fields: &mut BTreeMap<FieldName, ConvexValue>,
+    field: &str,
+    visibility: RecordedVisibility,
+) -> anyhow::Result<()> {
+    if let Some(visibility) = visibility {
+        let value = match visibility {
+            None => ConvexValue::Null,
+            Some(visibility) => ConvexValue::Boolean(visibility == EnvVarVisibility::Secret),
+        };
+        fields.insert(field.parse()?, value);
+    }
+    Ok(())
+}
+
+fn remove_visibility(
+    fields: &mut BTreeMap<FieldName, ConvexValue>,
+    field: &str,
+) -> anyhow::Result<RecordedVisibility> {
+    Ok(match fields.remove(field) {
+        None => None,
+        Some(ConvexValue::Null) => Some(None),
+        Some(ConvexValue::Boolean(true)) => Some(Some(EnvVarVisibility::Secret)),
+        Some(ConvexValue::Boolean(false)) => Some(Some(EnvVarVisibility::Config)),
+        Some(v) => anyhow::bail!("expected boolean or null for {field}, got {v:?}"),
+    })
+}
+
 #[derive(Debug, Clone, strum::EnumDiscriminants)]
 #[strum_discriminants(
     name(DeploymentAuditLogEventKind),
@@ -141,12 +205,17 @@ impl From<IndexDiff> for AuditLogIndexDiff {
 pub enum DeploymentAuditLogEvent {
     CreateEnvironmentVariable {
         name: EnvVarName,
+        visibility: RecordedVisibility,
     },
     UpdateEnvironmentVariable {
         name: EnvVarName,
+        visibility: RecordedVisibility,
+        previous_visibility: RecordedVisibility,
     },
     DeleteEnvironmentVariable {
         name: EnvVarName,
+        /// The visibility the variable had.
+        visibility: RecordedVisibility,
     },
     // The config fields are pinned to fixed values in proptests: generating
     // nested arbitrary `UsageLimitConfig`s inside this large derived enum
@@ -264,6 +333,16 @@ pub enum DeploymentAuditLogEvent {
         id: String,
         expiration_ts_ms: i64,
     },
+    DeleteExport {
+        id: String,
+    },
+    SetBackupSchedule {
+        previous: Option<BackupScheduleConfig>,
+        current: BackupScheduleConfig,
+    },
+    DeleteBackupSchedule {
+        config: BackupScheduleConfig,
+    },
     CreateIntegration {
         id: String,
         r#type: String,
@@ -317,6 +396,10 @@ pub enum DeploymentAuditLogEvent {
     CreateDataSync {
         sync_id: String,
     },
+    Unknown {
+        action: String,
+        metadata: ConvexObject,
+    },
 }
 
 impl From<IndexDiff> for DeploymentAuditLogEvent {
@@ -357,16 +440,30 @@ impl DeploymentAuditLogEventKind {
 }
 
 impl DeploymentAuditLogEvent {
-    pub fn action(&self) -> &'static str {
+    pub fn action(&self) -> &str {
+        if let Self::Unknown { action, .. } = self {
+            return action;
+        }
         DeploymentAuditLogEventKind::from(self).action()
     }
 
     pub fn metadata(self) -> anyhow::Result<ConvexObject> {
         match self {
-            DeploymentAuditLogEvent::CreateEnvironmentVariable { name }
-            | DeploymentAuditLogEvent::UpdateEnvironmentVariable { name }
-            | DeploymentAuditLogEvent::DeleteEnvironmentVariable { name } => {
-                obj!("variable_name" => name.to_string())
+            DeploymentAuditLogEvent::CreateEnvironmentVariable { name, visibility }
+            | DeploymentAuditLogEvent::DeleteEnvironmentVariable { name, visibility } => {
+                let mut fields = BTreeMap::from(obj!("variable_name" => name.to_string())?);
+                insert_visibility(&mut fields, "secret", visibility)?;
+                Ok(ConvexObject::try_from(fields)?)
+            },
+            DeploymentAuditLogEvent::UpdateEnvironmentVariable {
+                name,
+                visibility,
+                previous_visibility,
+            } => {
+                let mut fields = BTreeMap::from(obj!("variable_name" => name.to_string())?);
+                insert_visibility(&mut fields, "secret", visibility)?;
+                insert_visibility(&mut fields, "previous_secret", previous_visibility)?;
+                Ok(ConvexObject::try_from(fields)?)
             },
             DeploymentAuditLogEvent::CreateUsageLimit { id, config }
             | DeploymentAuditLogEvent::DeleteUsageLimit { id, config }
@@ -596,7 +693,8 @@ impl DeploymentAuditLogEvent {
                     "requestor" => requestor
                 )
             },
-            DeploymentAuditLogEvent::CancelExport { id } => {
+            DeploymentAuditLogEvent::CancelExport { id }
+            | DeploymentAuditLogEvent::DeleteExport { id } => {
                 obj!("id" => id)
             },
             DeploymentAuditLogEvent::SetExportExpiration {
@@ -604,6 +702,13 @@ impl DeploymentAuditLogEvent {
                 expiration_ts_ms,
             } => {
                 obj!("id" => id, "expiration_ts_ms" => expiration_ts_ms)
+            },
+            DeploymentAuditLogEvent::SetBackupSchedule { previous, current } => obj!(
+                "previous" => value::serde::to_value(previous)?,
+                "current" => value::serde::to_object(current)?
+            ),
+            DeploymentAuditLogEvent::DeleteBackupSchedule { config } => {
+                obj!("config" => value::serde::to_object(config)?)
             },
             DeploymentAuditLogEvent::CreateIntegration { id, r#type, config }
             | DeploymentAuditLogEvent::DeleteIntegration { id, r#type, config } => {
@@ -717,6 +822,7 @@ impl DeploymentAuditLogEvent {
             DeploymentAuditLogEvent::CreateDataSync { sync_id } => {
                 obj!("sync_id" => sync_id)
             },
+            DeploymentAuditLogEvent::Unknown { metadata, .. } => Ok(metadata),
         }
     }
 
@@ -875,12 +981,16 @@ impl TryFrom<ConvexObject> for DeploymentAuditLogEvent {
         let event = match &*action {
             "create_environment_variable" => DeploymentAuditLogEvent::CreateEnvironmentVariable {
                 name: remove_string(&mut fields, "variable_name")?.parse()?,
+                visibility: remove_visibility(&mut fields, "secret")?,
             },
             "delete_environment_variable" => DeploymentAuditLogEvent::DeleteEnvironmentVariable {
                 name: remove_string(&mut fields, "variable_name")?.parse()?,
+                visibility: remove_visibility(&mut fields, "secret")?,
             },
             "update_environment_variable" => DeploymentAuditLogEvent::UpdateEnvironmentVariable {
                 name: remove_string(&mut fields, "variable_name")?.parse()?,
+                visibility: remove_visibility(&mut fields, "secret")?,
+                previous_visibility: remove_visibility(&mut fields, "previous_secret")?,
             },
             "create_usage_limit" => DeploymentAuditLogEvent::CreateUsageLimit {
                 id: remove_string(&mut fields, "id")?,
@@ -1093,6 +1203,16 @@ impl TryFrom<ConvexObject> for DeploymentAuditLogEvent {
                     expiration_ts_ms,
                 }
             },
+            "delete_export" => DeploymentAuditLogEvent::DeleteExport {
+                id: remove_string(&mut fields, "id")?,
+            },
+            "set_backup_schedule" => DeploymentAuditLogEvent::SetBackupSchedule {
+                previous: remove_nullable_object(&mut fields, "previous")?,
+                current: remove_object(&mut fields, "current")?,
+            },
+            "delete_backup_schedule" => DeploymentAuditLogEvent::DeleteBackupSchedule {
+                config: remove_object(&mut fields, "config")?,
+            },
             "create_integration" => {
                 let metadata: IntegrationAuditMetadata =
                     value::serde::from_object(fields.try_into()?)?;
@@ -1201,7 +1321,10 @@ impl TryFrom<ConvexObject> for DeploymentAuditLogEvent {
             "create_data_sync" => DeploymentAuditLogEvent::CreateDataSync {
                 sync_id: remove_string(&mut fields, "sync_id")?,
             },
-            _ => anyhow::bail!("action {action} unrecognized"),
+            _ => DeploymentAuditLogEvent::Unknown {
+                action,
+                metadata: fields.try_into()?,
+            },
         };
         Ok(event)
     }

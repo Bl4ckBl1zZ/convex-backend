@@ -122,6 +122,7 @@ use common::{
     },
     types::{
         DeploymentMetadata,
+        UdfRuntime,
         UdfType,
     },
 };
@@ -198,7 +199,7 @@ use crate::{
     },
     helpers::{
         self,
-        deserialize_udf_result_pending,
+        deserialize_database_udf_result,
         pump_message_loop,
     },
     isolate::Isolate,
@@ -225,6 +226,7 @@ pub struct DatabaseUdfSyscallProvider<RT: Runtime> {
     udf_type: UdfType,
     path: ResolvedComponentFunctionPath,
     deployment: DeploymentMetadata,
+    udf_runtime: Option<UdfRuntime>,
     client_id: String,
     udf_server_version: Option<semver::Version>,
 
@@ -683,6 +685,7 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
             file_storage,
             module_loader,
             deployment,
+            udf_runtime,
         } = environment_data;
         let reuse_context = path_and_args.reuse_context();
         let (path, arguments, udf_server_version) = path_and_args.consume();
@@ -719,6 +722,7 @@ impl<RT: Runtime> DatabaseUdfEnvironment<RT> {
 
                     reactor_depth,
                     deployment,
+                    udf_runtime,
                     client_id,
                 },
                 pending_syscalls: WithHeapSize::default(),
@@ -988,7 +992,6 @@ where
         Ok(Ok(module))
     }
 
-    #[convex_macro::instrument_future]
     #[fastrace::trace]
     async fn run_inner(
         executor: &UdfRecursiveExecutor<RT>,
@@ -1277,24 +1280,7 @@ where
                 let result_v8_str: v8::Local<v8::String> = promise_result_v8.try_into()?;
                 let result_str = helpers::to_rust_string(&scope, &result_v8_str)?;
                 metrics::log_result_length(&result_str);
-                // Unresolved commit timestamps can only exist inside a
-                // mutation's transaction: in the mutation itself or in a
-                // nested call within one (a nested query can read one back
-                // from a pending write). A top-level query has no commit
-                // timestamp to resolve to, so it cannot return one.
-                let result = deserialize_udf_result_pending(&path, &result_str)?;
-                if matches!(udf_type, UdfType::Mutation | UdfType::Init) || reactor_depth > 0 {
-                    result
-                } else {
-                    match result {
-                        Ok(value) if value.is_pending() => Err(JsError::from_message(format!(
-                            "Function {} return value invalid: queries cannot return an \
-                             unresolved commit timestamp",
-                            path.clone().for_logging().debug_str()
-                        ))),
-                        result => result,
-                    }
-                }
+                deserialize_database_udf_result(&path, udf_type, reactor_depth, &result_str)?
             },
             v8::PromiseState::Rejected => {
                 let e = promise.result(&scope);

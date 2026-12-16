@@ -50,23 +50,24 @@ use chrono::{
 };
 use rsa::{
     pkcs1v15::SigningKey,
+    sha2::Sha256,
     signature::{
         SignatureEncoding,
         Signer,
     },
-    BigUint,
-    RsaPrivateKey,
-    RsaPublicKey,
+    BoxedUint,
+    PrivateKey,
+    PublicKey,
 };
 use serde::{
     de::DeserializeOwned,
     Serialize,
 };
-use sha2::Sha256;
 
 /// Limits decoding work on untrusted tokens before parsing.
 pub const MAX_JWT_SIZE: usize = 8 * 1024;
 
+const JWT_MEDIA_TYPE: &str = "JWT";
 const MIN_RSA_KEY_BITS: u64 = 2048;
 const MAX_KEY_ID_LENGTH: usize = 128;
 pub(crate) const MAX_VERIFICATION_KEYS: usize = 16;
@@ -129,8 +130,8 @@ impl PartialEq for Rs256JwtSigner {
     fn eq(&self, other: &Self) -> bool {
         // Matching modulus and exponent identify the same RSA key, so the public
         // half detects a rotated key. `SigningKey` has no comparison of its own.
-        fn public_half(signing_key: &SigningKey<Sha256>) -> RsaPublicKey {
-            AsRef::<RsaPrivateKey>::as_ref(signing_key).to_public_key()
+        fn public_half(signing_key: &SigningKey<Sha256>) -> PublicKey {
+            AsRef::<PrivateKey>::as_ref(signing_key).to_public_key()
         }
         self.key_id == other.key_id
             && public_half(&self.signing_key) == public_half(&other.signing_key)
@@ -156,13 +157,13 @@ impl Rs256JwtSigner {
         let (Some(d), Some(p), Some(q)) = (parameters.d, parameters.p, parameters.q) else {
             bail!("invalid JWT signing key");
         };
-        let private_key = RsaPrivateKey::from_components(
-            BigUint::from_bytes_be(&parameters.n.to_bytes_be()),
-            BigUint::from_bytes_be(&parameters.e.to_bytes_be()),
-            BigUint::from_bytes_be(&d.to_bytes_be()),
+        let private_key = PrivateKey::from_components(
+            BoxedUint::from_be_slice_vartime(&parameters.n.to_bytes_be()),
+            BoxedUint::from_be_slice_vartime(&parameters.e.to_bytes_be()),
+            BoxedUint::from_be_slice_vartime(&d.to_bytes_be()),
             vec![
-                BigUint::from_bytes_be(&p.to_bytes_be()),
-                BigUint::from_bytes_be(&q.to_bytes_be()),
+                BoxedUint::from_be_slice_vartime(&p.to_bytes_be()),
+                BoxedUint::from_be_slice_vartime(&q.to_bytes_be()),
             ],
         )
         .context("invalid JWT signing key")?;
@@ -181,13 +182,19 @@ impl Rs256JwtSigner {
         &self,
         claims: &ClaimsSet<C>,
     ) -> Result<Jwt, JwtError> {
-        sign_compact(&self.key_id, SignatureAlgorithm::RS256, claims, |input| {
-            Ok(self
-                .signing_key
-                .try_sign(input)
-                .map_err(|_| JwtError::SigningFailed)?
-                .to_vec())
-        })
+        sign_compact(
+            &self.key_id,
+            SignatureAlgorithm::RS256,
+            JWT_MEDIA_TYPE,
+            claims,
+            |input| {
+                Ok(self
+                    .signing_key
+                    .try_sign(input)
+                    .map_err(|_| JwtError::SigningFailed)?
+                    .to_vec())
+            },
+        )
     }
 }
 
@@ -249,27 +256,43 @@ impl Es256JwtSigner {
         &self,
         claims: &ClaimsSet<C>,
     ) -> Result<Jwt, JwtError> {
-        sign_compact(&self.key_id, SignatureAlgorithm::ES256, claims, |input| {
-            // `FIXED` signatures are the 64-byte `r || s` encoding JWS requires
-            // (RFC 7518 §3.4), not ASN.1 DER.
-            Ok(self
-                .key_pair
-                .sign(&SystemRandom::new(), input)
-                .map_err(|_| JwtError::SigningFailed)?
-                .as_ref()
-                .to_vec())
-        })
+        self.sign_with_type(JWT_MEDIA_TYPE, claims)
+    }
+
+    pub fn sign_with_type<C: Serialize + DeserializeOwned>(
+        &self,
+        media_type: &str,
+        claims: &ClaimsSet<C>,
+    ) -> Result<Jwt, JwtError> {
+        sign_compact(
+            &self.key_id,
+            SignatureAlgorithm::ES256,
+            media_type,
+            claims,
+            |input| {
+                // `FIXED` signatures are the 64-byte `r || s` encoding JWS requires
+                // (RFC 7518 §3.4), not ASN.1 DER.
+                Ok(self
+                    .key_pair
+                    .sign(&SystemRandom::new(), input)
+                    .map_err(|_| JwtError::SigningFailed)?
+                    .as_ref()
+                    .to_vec())
+            },
+        )
     }
 }
 
 fn sign_compact<C: Serialize + DeserializeOwned>(
     key_id: &str,
     algorithm: SignatureAlgorithm,
+    media_type: &str,
     claims: &ClaimsSet<C>,
     sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, JwtError>,
 ) -> Result<Jwt, JwtError> {
     let header = Header::from_registered_header(RegisteredHeader {
         algorithm,
+        media_type: Some(media_type.to_owned()),
         key_id: Some(key_id.to_owned()),
         ..Default::default()
     });
@@ -389,9 +412,9 @@ fn validate_public_verification_key(key: &JWK<Empty>) -> anyhow::Result<&str> {
             && parameters.other_primes_info.is_none(),
         "invalid JWT verification key"
     );
-    RsaPublicKey::new(
-        BigUint::from_bytes_be(&parameters.n.to_bytes_be()),
-        BigUint::from_bytes_be(&parameters.e.to_bytes_be()),
+    PublicKey::new(
+        BoxedUint::from_be_slice_vartime(&parameters.n.to_bytes_be()),
+        BoxedUint::from_be_slice_vartime(&parameters.e.to_bytes_be()),
     )
     .context("invalid JWT verification key")?;
     Ok(key_id)

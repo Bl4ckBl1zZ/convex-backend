@@ -50,7 +50,10 @@ use common::{
     },
 };
 use futures::{
-    future::BoxFuture,
+    future::{
+        self,
+        BoxFuture,
+    },
     io::{
         Error as IoError,
         ErrorKind as IoErrorKind,
@@ -203,6 +206,21 @@ pub trait Storage: Send + Sync + Debug {
     ) -> anyhow::Result<ObjectKey>;
     /// Delete the given object.
     async fn delete_object(&self, key: &ObjectKey) -> anyhow::Result<()>;
+
+    /// Delete the given objects, returning each key that failed to delete
+    /// with its error. Deleting a missing key succeeds. An `Err` means a whole
+    /// request failed, and some of the objects may still be deleted.
+    async fn delete_objects(
+        &self,
+        keys: Vec<ObjectKey>,
+    ) -> anyhow::Result<Vec<(ObjectKey, anyhow::Error)>> {
+        let results = future::join_all(keys.iter().map(|key| self.delete_object(key))).await;
+        Ok(keys
+            .into_iter()
+            .zip(results)
+            .filter_map(|(key, result)| result.err().map(|e| (key, e)))
+            .collect())
+    }
 
     /// Upload `bytes` to `key`, overwriting any object already at that key.
     ///
@@ -892,24 +910,29 @@ impl TryFrom<ClientDrivenUpload> for ClientDrivenUploadToken {
     }
 }
 
-impl TryFrom<ClientDrivenUploadToken> for ClientDrivenUpload {
-    type Error = anyhow::Error;
-
-    fn try_from(value: ClientDrivenUploadToken) -> Result<Self, Self::Error> {
-        let v: JsonValue = serde_json::from_str(&value.0)?;
-        let object_key = v
+impl<RT: Runtime> LocalDirStorage<RT> {
+    fn validate_upload_token(
+        &self,
+        token: ClientDrivenUploadToken,
+    ) -> anyhow::Result<ClientDrivenUpload> {
+        let v: JsonValue = serde_json::from_str(&token.0)?;
+        let key = v
             .get("objectKey")
             .context("missing objectKey")?
             .as_str()
-            .context("objectKey should be str")?
-            .try_into()?;
-        let filepath = v
+            .context("objectKey should be str")?;
+        // Local uploads are single files directly under the storage root.
+        anyhow::ensure!(!key.contains(['/', '\\']) && key != "..");
+        let object_key = ObjectKey::try_from(key)?;
+        let token_path = v
             .get("filepath")
             .context("missing filepath")?
             .as_str()
-            .context("filepath should be str")?
-            .parse()?;
-        Ok(Self {
+            .context("filepath should be str")?;
+        let filepath = self.dir.join(self.filename_for_key(object_key.clone()));
+        anyhow::ensure!(filepath.as_os_str() == token_path);
+        anyhow::ensure!(filepath.symlink_metadata()?.is_file());
+        Ok(ClientDrivenUpload {
             object_key,
             filepath,
         })
@@ -993,7 +1016,7 @@ impl<RT: Runtime> Storage for LocalDirStorage<RT> {
         let ClientDrivenUpload {
             object_key,
             filepath,
-        } = token.try_into()?;
+        } = self.validate_upload_token(token)?;
         let file = OpenOptions::new().append(true).open(filepath)?;
         let mut upload = LocalDirUpload {
             object_key,
@@ -1009,11 +1032,7 @@ impl<RT: Runtime> Storage for LocalDirStorage<RT> {
         token: ClientDrivenUploadToken,
         _part_tokens: Vec<ClientDrivenUploadPartToken>,
     ) -> anyhow::Result<ObjectKey> {
-        let ClientDrivenUpload {
-            object_key,
-            filepath: _,
-        } = token.try_into()?;
-        Ok(object_key)
+        Ok(self.validate_upload_token(token)?.object_key)
     }
 
     async fn signed_url(&self, key: ObjectKey, _expires_in: Duration) -> anyhow::Result<String> {
@@ -1086,17 +1105,23 @@ impl<RT: Runtime> Storage for LocalDirStorage<RT> {
         &self,
         key: &FullyQualifiedObjectKey,
     ) -> anyhow::Result<Option<ObjectAttributes>> {
-        let path = Path::new(key.as_str());
-        let mut buf = vec![];
-        let result = File::open(path);
-        if result.is_err() {
-            return Ok(None);
+        // A key's path can be a directory of other objects or lie under an
+        // object's file. Either way the key is missing.
+        match fs::metadata(key.as_str()) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(ObjectAttributes {
+                size: metadata.len(),
+            })),
+            Ok(_) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            },
+            Err(e) => Err(e.into()),
         }
-        let mut file = result.unwrap();
-        file.read_to_end(&mut buf)?;
-        Ok(Some(ObjectAttributes {
-            size: buf.len() as u64,
-        }))
     }
 
     fn storage_type_proto(&self) -> pb::searchlight::StorageType {

@@ -17,6 +17,7 @@ use std::{
         max,
         min,
     },
+    collections::BTreeSet,
     num::{
         NonZeroU32,
         NonZeroUsize,
@@ -82,6 +83,10 @@ pub static COMPONENT_GET_USER_IDENTITY_LOG_SAMPLE_RATIO: LazyLock<f64> =
 pub static MAX_UDF_EXECUTION: LazyLock<usize> =
     LazyLock::new(|| env_config("MAX_UDF_EXECUTION", 1000));
 
+/// How many failed UDF executions with distinct stack traces to keep in memory.
+pub static MAX_RECENT_ERRORS: LazyLock<usize> =
+    LazyLock::new(|| env_config("MAX_RECENT_ERRORS", 100));
+
 /// What is the metrics aggregation window for UDF metrics?
 pub static UDF_METRICS_BUCKET_WIDTH: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_secs(env_config("UDF_METRICS_BUCKET_WIDTH_SECS", 60)));
@@ -97,7 +102,7 @@ pub static UDF_METRICS_MIN_DURATION: LazyLock<Duration> =
 
 /// Maximum duration to record in a histogram bucket.
 pub static UDF_METRICS_MAX_DURATION: LazyLock<Duration> = LazyLock::new(|| {
-    Duration::from_millis(env_config("UDF_METRICS_MAX_DURATION_MS", 15 * 60 * 1000))
+    Duration::from_millis(env_config("UDF_METRICS_MAX_DURATION_MS", 30 * 60 * 1000))
 });
 
 /// How many significant figures to store in a histogram bucket.
@@ -216,7 +221,7 @@ pub static V8_ACTION_USER_TIMEOUT: LazyLock<Duration> =
 /// NOTE: If you update this, make sure to update the actions resource limits in
 /// the docs.
 pub static NODE_ACTION_USER_TIMEOUT: LazyLock<Duration> =
-    LazyLock::new(|| Duration::from_secs(env_config("NODE_ACTION_USER_TIMEOUT_SECS", 600)));
+    LazyLock::new(|| Duration::from_secs(env_config("NODE_ACTION_USER_TIMEOUT_SECS", 1500)));
 
 /// Upper bound for user action execution across the V8 and Node runtimes.
 pub static MAX_ACTION_USER_TIMEOUT: LazyLock<Duration> =
@@ -379,10 +384,32 @@ pub static DEFAULT_DOCUMENTS_PAGE_SIZE: LazyLock<u32> =
 pub static DOCUMENTS_IN_MEMORY: LazyLock<usize> =
     LazyLock::new(|| env_config("DOCUMENTS_IN_MEMORY", 512));
 
-/// Number of times to retry on retriable errors (out-of-retention, database
-/// timeout) in TableIterator
+/// Number of times TableIterator retries a page read that falls out of
+/// retention, or that times out once its page size is 1.
 pub static TABLE_ITERATOR_MAX_RETRIES: LazyLock<u32> =
     LazyLock::new(|| env_config("TABLE_ITERATOR_MAX_RETRIES", 1));
+
+/// Initial backoff before TableIterator retries a page read that timed out.
+pub static TABLE_ITERATOR_TIMEOUT_INITIAL_BACKOFF: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_millis(env_config(
+        "TABLE_ITERATOR_TIMEOUT_INITIAL_BACKOFF_MS",
+        1000,
+    ))
+});
+
+/// Maximum backoff before TableIterator retries a page read that timed out.
+pub static TABLE_ITERATOR_TIMEOUT_MAX_BACKOFF: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_millis(env_config(
+        "TABLE_ITERATOR_TIMEOUT_MAX_BACKOFF_MS",
+        30 * 1000,
+    ))
+});
+
+/// Consecutive full pages after which TableIterator doubles a page size that a
+/// timeout shrank. Waiting this long limits a persistently slow stretch of a
+/// table to one timeout per this many pages.
+pub static TABLE_ITERATOR_PAGE_SIZE_GROWTH_FULL_PAGES: LazyLock<u32> =
+    LazyLock::new(|| env_config("TABLE_ITERATOR_PAGE_SIZE_GROWTH_FULL_PAGES", 16));
 
 /// Documents per `by_id` page when the SchemaWorker walks a table.
 pub static SCHEMA_WORKER_PAGE_SIZE: LazyLock<usize> =
@@ -1636,7 +1663,11 @@ pub static FUNRUN_MAX_CPU_PRESSURE: LazyLock<f64> =
 ///
 /// You can check go/num-instances-with-lambdas
 pub static AWS_LAMBDA_DEPLOY_SPLAY: LazyLock<Duration> =
-    LazyLock::new(|| Duration::from_secs(env_config("AWS_LAMBDA_DEPLOY_SPLAY_SECONDS", 172800)));
+    LazyLock::new(|| Duration::from_secs(env_config("AWS_LAMBDA_DEPLOY_SPLAY_SECONDS", 345600)));
+
+/// Headroom over NODE_ACTION_USER_TIMEOUT for cold start and response flush.
+pub static AWS_LAMBDA_TIMEOUT_BUFFER: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("AWS_LAMBDA_TIMEOUT_BUFFER_SECS", 30)));
 
 /// How long of a window to debounce static lambda deployments. Don't allow too
 /// many static deploys in a small window to protect the infrastructure.
@@ -1960,11 +1991,11 @@ pub static HTTP_SERVER_TIMEOUT_DURATION: LazyLock<Duration> =
 /// The limit on the request size to /push_config.
 // Schema and code bundle pushes must be less than this.
 pub static MAX_PUSH_BYTES: LazyLock<usize> =
-    LazyLock::new(|| env_config("MAX_PUSH_BYTES", 200_000_000));
+    LazyLock::new(|| env_config("MAX_PUSH_BYTES", 500_000_000));
 
 /// The limit on the size of push-time messages to and from funrun (analyze and
 /// schema, auth config, and component definition evaluation).
-/// This needs to be large enough to cover all of `MAX_UNZIPPED_PACKAGES_SIZE`,
+/// This needs to be large enough to cover all of `MAX_ISOLATE_PACKAGE_SIZE`,
 /// plus some buffer for environment variables, module paths, and protobuf
 /// framing.
 pub static MAX_FUNRUN_PUSH_MESSAGE_SIZE: LazyLock<usize> =
@@ -2273,7 +2304,7 @@ pub static SEND_COMMIT_MESSAGE_TIMEOUT_MILLIS: LazyLock<Duration> =
 /// Identity. Notably V8_ACTION_USER_TIMEOUT and NODE_ACTION_USER_TIMEOUT.
 pub static ADMIN_IDENTITY_EXPIRATION_DELAY: LazyLock<Duration> = LazyLock::new(|| {
     max(
-        *V8_ACTION_USER_TIMEOUT,
+        *MAX_ACTION_USER_TIMEOUT,
         Duration::from_secs(env_config("ADMIN_IDENTITY_EXPIRATION_DELAY_SECS", 2000)),
     )
 });
@@ -2336,7 +2367,7 @@ pub static GRPC_KEEPALIVE_INTERVAL: LazyLock<Duration> =
 pub static GRPC_KEEPALIVE_TIMEOUT: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_secs(env_config("GRPC_KEEPALIVE_TIMEOUT_SECONDS", 15)));
 
-/// Longest lifetime `ctx.auth.signJwt` may give a token.
+/// Longest lifetime `signJwt` may give a token.
 pub static DEPLOYMENT_JWT_MAX_LIFETIME: LazyLock<Duration> = LazyLock::new(|| {
     Duration::from_secs(env_config("DEPLOYMENT_JWT_MAX_LIFETIME_SECONDS", 60 * 60))
 });
@@ -2364,6 +2395,30 @@ pub static MAX_LOG_LINES_DATABASE_UDFS: LazyLock<usize> =
 /// from its checkpoint on the restart after this is unset.
 pub static DISABLE_S3_EXPORT: LazyLock<bool> =
     LazyLock::new(|| env_config("DISABLE_S3_EXPORT", false));
+
+/// Prototype: analytics runs only for S3 exports that write to one of these
+/// AWS accounts (comma-separated IDs). The default is Convex's own accounts;
+/// empty turns analytics off.
+pub static ANALYTICS_EXPORT_AWS_ACCOUNTS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    let accounts = env_config(
+        "ANALYTICS_EXPORT_AWS_ACCOUNTS",
+        "625132402745,715951115348,608645726753,685401541621".to_owned(),
+    );
+    let accounts = accounts.split(',').map(|account| account.trim().to_owned());
+    accounts.filter(|account| !account.is_empty()).collect()
+});
+
+/// Prototype: S3 exports to [`ANALYTICS_EXPORT_AWS_ACCOUNTS`] also keep a
+/// current-state table beside each change log, with one row per live document
+/// and no tombstones. Porter folds each log into it once the initial snapshot
+/// is done.
+pub static S3_EXPORT_FOLD_CURRENT: LazyLock<bool> =
+    LazyLock::new(|| env_config("S3_EXPORT_FOLD_CURRENT", false));
+
+/// How long Porter waits between folds of one S3 export table. Readers that
+/// need fresher data merge the change log's rows after the last fold.
+pub static S3_EXPORT_FOLD_INTERVAL: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_FOLD_INTERVAL_SECS", 300)));
 
 /// Number of parallel Glue table writes in one S3 export page.
 pub static S3_EXPORT_GLUE_CONCURRENCY: LazyLock<usize> =

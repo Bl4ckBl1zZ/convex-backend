@@ -33,14 +33,22 @@ use common::{
         Runtime,
     },
 };
+use fastrace::{
+    collector::SpanContext,
+    future::FutureExt as _,
+    Span,
+};
 use futures::{
     pin_mut,
     select_biased,
     FutureExt,
 };
-use tokio::sync::{
-    mpsc,
-    oneshot,
+use tokio::{
+    sync::{
+        mpsc,
+        oneshot,
+    },
+    time::Instant,
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -48,10 +56,12 @@ use crate::metrics;
 
 /// One commit's rows, waiting to be written to persistence as part of a batch.
 struct WriteRequest {
+    submitted_at: Instant,
     documents: Vec<DocumentLogEntry>,
     indexes: Vec<PersistenceIndexEntry>,
     size_bytes: u64,
-    ack: oneshot::Sender<anyhow::Result<()>>,
+    span: Span,
+    ack: oneshot::Sender<anyhow::Result<Duration>>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,18 +117,23 @@ impl WriteBatcher {
         (Self { tx }, handle)
     }
 
+    /// Returns the wait from submission until the first persistence write
+    /// attempt.
     pub async fn write(
         &self,
         documents: Vec<DocumentLogEntry>,
         indexes: Vec<PersistenceIndexEntry>,
         size_bytes: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Duration> {
         let (ack, ack_rx) = oneshot::channel();
+        let span = Span::enter_with_local_parent("WriteBatcher::write");
         self.tx
             .send(WriteRequest {
+                submitted_at: Instant::now(),
                 documents,
                 indexes,
                 size_bytes,
+                span,
                 ack,
             })
             .map_err(|_| anyhow::anyhow!("committer write batcher has shut down"))?;
@@ -132,7 +147,8 @@ struct Batch {
     documents: Vec<DocumentLogEntry>,
     indexes: Vec<PersistenceIndexEntry>,
     size_bytes: u64,
-    acks: Vec<oneshot::Sender<anyhow::Result<()>>>,
+    spans: Vec<Span>,
+    acks: Vec<(Instant, oneshot::Sender<anyhow::Result<Duration>>)>,
 }
 
 impl Batch {
@@ -141,6 +157,7 @@ impl Batch {
             documents: Vec::new(),
             indexes: Vec::new(),
             size_bytes: 0,
+            spans: Vec::new(),
             acks: Vec::new(),
         };
         batch.push(request);
@@ -151,7 +168,8 @@ impl Batch {
         self.documents.extend(request.documents);
         self.indexes.extend(request.indexes);
         self.size_bytes += request.size_bytes;
-        self.acks.push(request.ack);
+        self.spans.push(request.span);
+        self.acks.push((request.submitted_at, request.ack));
     }
 
     fn is_full(&self, config: &WriteBatcherConfig) -> bool {
@@ -208,46 +226,93 @@ async fn write_batch<RT: Runtime>(runtime: RT, persistence: Arc<dyn Persistence>
         documents,
         indexes,
         size_bytes,
+        spans,
         acks,
     } = batch;
-    metrics::log_write_batch(acks.len(), documents.len(), size_bytes);
+    let num_commits = acks.len();
+    metrics::log_write_batch(num_commits, documents.len(), size_bytes);
+    let batch_span = make_batch_span(&spans, num_commits, documents.len(), size_bytes);
     let mut backoff = Backoff::new(
         *INITIAL_PERSISTENCE_WRITES_BACKOFF,
         *MAX_PERSISTENCE_WRITES_BACKOFF,
     );
-    let result = loop {
-        let timer = metrics::commit_persistence_write_timer();
-        match persistence
-            .write(&documents, &indexes, ConflictStrategy::Error)
-            .await
-        {
-            Ok(()) => {
-                timer.finish();
-                break Ok(());
-            },
-            Err(mut e) => {
-                // MySQL rolls back the deadlock victim's entire transaction, so
-                // retrying the batch with the same timestamps is safe.
-                if !is_transient_db_error(&e) && !is_db_deadlock_error(&e) {
-                    break Err(e);
-                }
-                let delay = backoff.fail(&mut runtime.rng());
-                tracing::error!("Failed to write to persistence, retrying");
-                report_error(&mut e).await;
-                runtime.wait(delay).await;
-            },
+    let started_at = Instant::now();
+    let acks: Vec<_> = acks
+        .into_iter()
+        .map(|(submitted_at, ack)| {
+            let wait = started_at - submitted_at;
+            metrics::log_commit_write_batch_wait(wait);
+            (wait, ack)
+        })
+        .collect();
+    let result = async {
+        loop {
+            let timer = metrics::commit_persistence_write_timer();
+            match persistence
+                .write(&documents, &indexes, ConflictStrategy::Error)
+                .await
+            {
+                Ok(()) => {
+                    timer.finish();
+                    break Ok(());
+                },
+                Err(mut e) => {
+                    // MySQL rolls back the deadlock victim's entire transaction, so
+                    // retrying the batch with the same timestamps is safe.
+                    if !is_transient_db_error(&e) && !is_db_deadlock_error(&e) {
+                        break Err(e);
+                    }
+                    let delay = backoff.fail(&mut runtime.rng());
+                    tracing::error!("Failed to write to persistence, retrying");
+                    report_error(&mut e).await;
+                    runtime.wait(delay).await;
+                },
+            }
         }
-    };
+    }
+    .in_span(batch_span)
+    .await;
+    drop(spans);
     match result {
         Ok(()) => {
-            for ack in acks {
-                let _ = ack.send(Ok(()));
+            for (wait, ack) in acks {
+                let _ = ack.send(Ok(wait));
             }
         },
         Err(e) => {
-            for ack in acks {
+            for (_, ack) in acks {
                 let _ = ack.send(Err(recapture_stacktrace_noreport(&e)));
             }
         },
     }
+}
+
+fn make_batch_span(
+    spans: &[Span],
+    num_commits: usize,
+    num_documents: usize,
+    size_bytes: u64,
+) -> Span {
+    let mut active = spans.iter().filter(|s| SpanContext::from_span(s).is_some());
+    let Some(primary) = active.next() else {
+        return Span::noop();
+    };
+    let mut batch_span = Span::enter_with_parent("WriteBatcher::write_batch", primary)
+        .with_properties(|| {
+            [
+                ("batch_commits", num_commits.to_string()),
+                ("batch_documents", num_documents.to_string()),
+                ("batch_bytes", size_bytes.to_string()),
+            ]
+        });
+    let batch_ctx = SpanContext::from_span(&batch_span);
+    for other in active {
+        if let Some(ctx) = SpanContext::from_span(other) {
+            batch_span = batch_span.with_link(ctx);
+        }
+        if let Some(batch_ctx) = batch_ctx {
+            other.add_link(batch_ctx);
+        }
+    }
+    batch_span
 }

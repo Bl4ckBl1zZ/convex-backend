@@ -246,22 +246,12 @@ export function withPageAuthRequired(
       throw error;
     }
 
-    // If there's a custom getServerSideProps, call it
-    if (options.getServerSideProps) {
-      const result = await options.getServerSideProps(context);
-
-      // Merge session info with the result
-      if (result.props) {
-        result.props.session = session;
-      }
-
-      return result;
+    const result = options.getServerSideProps
+      ? await options.getServerSideProps(context)
+      : { props: {} };
+    if (session && result.props) {
+      result.props.user = session.user;
     }
-
-    return {
-      props: {
-        session,
-      },
-    };
+    return result;
   };
 }

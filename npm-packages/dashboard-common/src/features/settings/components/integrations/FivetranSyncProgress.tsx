@@ -1,3 +1,4 @@
+import { REPLAY_MASK_CLASS } from "@common/lib/sessionReplay";
 import { useContext, useMemo, useState } from "react";
 import type {
   ActiveDataSync,
@@ -16,10 +17,7 @@ import { ProgressBar, ProgressBarWithPercent } from "@ui/ProgressBar";
 import { Spinner } from "@ui/Spinner";
 import { cn } from "@ui/cn";
 import { TimestampDistance } from "@common/elements/TimestampDistance";
-import {
-  DeploymentInfoContext,
-  PermissionsContext,
-} from "@common/lib/deploymentContext";
+import { PermissionsContext } from "@common/lib/deploymentContext";
 import { useActiveDataSyncs } from "@common/features/settings/lib/api";
 import { formatNumber, formatNumberCompact } from "@common/lib/format";
 import { HealthLabel } from "./HealthIndicator";
@@ -53,10 +51,9 @@ const IDLE_SYNC_MS = 1.5 * 24 * 60 * 60 * 1000;
  * one card that reports syncs rather than for every card on the page.
  */
 export function FivetranSyncStatus({ setupHref }: { setupHref: string }) {
-  const { showFivetranSyncProgress } = useContext(DeploymentInfoContext);
   const { useIsOperationAllowed } = useContext(PermissionsContext);
   const canViewData = useIsOperationAllowed("ViewData");
-  const allSyncs = useActiveDataSyncs(showFivetranSyncProgress && canViewData);
+  const allSyncs = useActiveDataSyncs(canViewData);
   const syncs = useMemo(
     () =>
       allSyncs?.filter((sync) =>
@@ -268,7 +265,9 @@ function SnapshotDetail({ status }: { status: ActiveDataSyncSnapshotting }) {
           </div>
         }
       >
-        <span className="underline decoration-dotted">{table}</span>
+        <span className={`underline decoration-dotted ${REPLAY_MASK_CLASS}`}>
+          {table}
+        </span>
       </Tooltip>
       {` · table ${formatNumber(tableIndex)} of ${formatNumber(status.totalTables)} · ${documents}`}
     </>

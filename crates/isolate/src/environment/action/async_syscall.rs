@@ -47,10 +47,13 @@ use vector::{
 
 use super::task_executor::TaskExecutor;
 use crate::{
-    environment::helpers::{
-        remove_rejected_before_execution,
-        with_argument_error,
-        ArgName,
+    environment::{
+        action::service_token::ServiceTokenKind,
+        helpers::{
+            remove_rejected_before_execution,
+            with_argument_error,
+            ArgName,
+        },
     },
     metrics::async_syscall_timer,
 };
@@ -85,10 +88,14 @@ impl<RT: Runtime> TaskExecutor<RT> {
                 "1.0/actions/schedule" => self.async_syscall_schedule(args).await?.into(),
                 "1.0/actions/cancel_job" => self.async_syscall_cancel_job(args).await?.into(),
                 "1.0/actions/vectorSearch" => self.async_syscall_vectorSearch(args).await?.into(),
+                "1.0/actions/analyticsQuery" => {
+                    self.async_syscall_analyticsQuery(args).await?.into()
+                },
                 "1.0/getFunctionMetadata" => self.async_syscall_getFunctionMetadata()?.into(),
                 "1.0/getDeploymentMetadata" => self.async_syscall_getDeploymentMetadata()?.into(),
                 "1.0/getRequestMetadata" => self.async_syscall_getRequestMetadata()?.into(),
                 "1.0/getUserIdentity" => self.async_syscall_getUserIdentity(args).await?.into(),
+                "1.0/signJwt" => self.async_syscall_signJwt(args)?.into(),
                 "1.0/getDeploymentJwks" => self.async_syscall_getDeploymentJwks()?.into(),
                 "1.0/storageDelete" => self.async_syscall_storageDelete(args).await?.into(),
                 "1.0/storageGetMetadata" => {
@@ -137,7 +144,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         result.map(|JsonString(s)| s)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_actions_runQuery(
         &self,
         args: JsonValue,
@@ -187,13 +193,36 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(value)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_createServiceToken(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
-        // Claims are chosen entirely by the backend per service; the caller only
-        // names the service.
-        let CreateServiceTokenArgs {
-            service: Service::AiGateway,
-        } = with_argument_error("createServiceToken", || Ok(serde_json::from_value(args)?))?;
+        // Claims are chosen entirely by the backend; the caller only names the
+        // service or integration.
+        let CreateServiceTokenArgs { service } =
+            with_argument_error("createServiceToken", || Ok(serde_json::from_value(args)?))?;
+        let token = match service {
+            TokenService::AiGateway => self.ai_gateway_token().await?,
+            TokenService::Integration(integration) => self.integration_token(integration).await?,
+        };
+        Ok(JsonValue::String(token))
+    }
+
+    async fn integration_token(&self, integration: String) -> anyhow::Result<String> {
+        let action_callbacks = self.action_callbacks.clone();
+        let identity = self.identity.clone();
+        let request_id = self.context.request_id.clone();
+        self.service_token
+            .get_or_mint(
+                ServiceTokenKind::Integration(integration.clone()),
+                || self.rt.system_time(),
+                || async move {
+                    action_callbacks
+                        .create_integration_runtime_token(identity, integration, request_id)
+                        .await
+                },
+            )
+            .await
+    }
+
+    async fn ai_gateway_token(&self) -> anyhow::Result<String> {
         // Every value here comes from the executor's own state, so a function
         // cannot misattribute its spend by lying about who it is.
         let component_path = self.component_path.clone();
@@ -210,9 +239,9 @@ impl<RT: Runtime> TaskExecutor<RT> {
         let action_callbacks = self.action_callbacks.clone();
         let identity = self.identity.clone();
         let request_id = self.context.request_id.clone();
-        let token = self
-            .service_token
+        self.service_token
             .get_or_mint(
+                ServiceTokenKind::AiGateway,
                 || self.rt.system_time(),
                 || async move {
                     action_callbacks
@@ -220,8 +249,7 @@ impl<RT: Runtime> TaskExecutor<RT> {
                         .await
                 },
             )
-            .await?;
-        Ok(JsonValue::String(token))
+            .await
     }
 
     fn async_syscall_getServiceUrl(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
@@ -231,7 +259,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(JsonValue::String(AI_GATEWAY_URL.to_owned()))
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_actions_runMutation(
         &self,
         args: JsonValue,
@@ -281,7 +308,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(value)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_actions_runAction(
         &self,
         args: JsonValue,
@@ -331,7 +357,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(value)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_schedule(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -378,7 +403,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(JsonValue::from(virtual_id))
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_cancel_job(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -397,7 +421,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(JsonValue::Null)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_vectorSearch(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
         let VectorSearchRequest { query } = serde_json::from_value(args)?;
         let component_id = self.component_id();
@@ -414,6 +437,34 @@ impl<RT: Runtime> TaskExecutor<RT> {
         self.usage_tracker.add(usage_stats);
         let results: Vec<_> = results.into_iter().map(JsonValue::from).collect();
         Ok(json!({ "results": results }))
+    }
+
+    async fn async_syscall_analyticsQuery(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
+        #[derive(serde::Deserialize)]
+        struct AnalyticsQueryArgs {
+            sql: String,
+            parameters: Option<serde_json::Map<String, JsonValue>>,
+            #[serde(rename = "timeoutMs")]
+            timeout_ms: Option<u64>,
+        }
+        let AnalyticsQueryArgs {
+            sql,
+            parameters,
+            timeout_ms,
+        } = serde_json::from_value(args)?;
+        // Only the app's own tables for now: a component would otherwise read
+        // the tables of the app that mounts it.
+        anyhow::ensure!(
+            self.component_id().is_root(),
+            ErrorMetadata::bad_request(
+                "AnalyticsNotInComponents",
+                "analytics.query is not available in components",
+            )
+        );
+        let parameters = parameters.map(|p| JsonValue::Object(p).to_string());
+        self.action_callbacks
+            .analytics_query(self.identity.clone(), sql, parameters, timeout_ms)
+            .await
     }
 
     fn async_syscall_getFunctionMetadata(&self) -> anyhow::Result<JsonValue> {
@@ -457,9 +508,21 @@ impl<RT: Runtime> TaskExecutor<RT> {
         }))
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_getUserIdentity(&self, _args: JsonValue) -> anyhow::Result<JsonValue> {
         self.user_identity()
+    }
+
+    /// Signs a JWT at wall-clock time.
+    fn async_syscall_signJwt(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
+        let origin = self.convex_origin()?;
+        let token = udf::deployment_jwt::mint(
+            self.key_broker.deployment_jwt_keys()?,
+            origin.as_str(),
+            self.component_path.clone(),
+            args,
+            self.rt.system_time(),
+        )?;
+        Ok(JsonValue::String(token))
     }
 
     fn async_syscall_getDeploymentJwks(&self) -> anyhow::Result<JsonValue> {
@@ -483,7 +546,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(serde_json::to_value(postUrl)?)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_storageGetUrl(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -501,7 +563,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(url.into())
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_storageDelete(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -520,7 +581,6 @@ impl<RT: Runtime> TaskExecutor<RT> {
         Ok(JsonValue::Null)
     }
 
-    #[convex_macro::instrument_future]
     async fn async_syscall_storageGetMetadata(&self, args: JsonValue) -> anyhow::Result<JsonValue> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -590,17 +650,27 @@ impl<RT: Runtime> TaskExecutor<RT> {
     }
 }
 
-/// The service a `1.0/createServiceToken` or `1.0/getServiceUrl` syscall
-/// names.
+/// The service a `1.0/getServiceUrl` syscall names.
 #[derive(Deserialize, Debug, PartialEq, Eq)]
 enum Service {
     #[serde(rename = "ai-gateway")]
     AiGateway,
 }
 
+/// The service a `1.0/createServiceToken` syscall names. Any name other than a
+/// Convex-managed service is an integration, which the integration minter
+/// validates against the integrations it knows.
+#[derive(Deserialize, Debug, PartialEq, Eq)]
+enum TokenService {
+    #[serde(rename = "ai-gateway")]
+    AiGateway,
+    #[serde(untagged)]
+    Integration(String),
+}
+
 #[derive(Deserialize)]
 struct CreateServiceTokenArgs {
-    service: Service,
+    service: TokenService,
 }
 
 #[derive(Deserialize)]

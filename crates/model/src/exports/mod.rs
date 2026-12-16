@@ -19,7 +19,10 @@ use common::{
         Order,
         Query,
     },
-    runtime::Runtime,
+    runtime::{
+        Runtime,
+        UnixTimestamp,
+    },
     types::ObjectKey,
 };
 use database::{
@@ -27,6 +30,7 @@ use database::{
     SystemMetadataModel,
     Transaction,
 };
+use errors::ErrorMetadata;
 use sync_types::Timestamp;
 use types::{
     ExportFormat,
@@ -99,6 +103,12 @@ pub struct ExportsModel<'a, RT: Runtime> {
 impl<'a, RT: Runtime> ExportsModel<'a, RT> {
     pub fn new(tx: &'a mut Transaction<RT>) -> Self {
         Self { tx }
+    }
+
+    pub fn is_expired(&self, expiration_ts: u64) -> bool {
+        // Deletes use database time. Natural expiration follows wall time.
+        let read_ts = UnixTimestamp::from_nanos((*self.tx.begin_timestamp()).into());
+        UnixTimestamp::from_nanos(expiration_ts) <= self.tx.runtime().unix_timestamp().max(read_ts)
     }
 
     pub async fn insert_requested(
@@ -232,6 +242,31 @@ impl<'a, RT: Runtime> ExportsModel<'a, RT> {
         SystemMetadataModel::new_global(self.tx)
             .replace(id, export.try_into()?)
             .await?;
+        Ok(())
+    }
+
+    pub async fn delete(&mut self, snapshot_id: DeveloperDocumentId) -> anyhow::Result<()> {
+        let (id, mut export) = self
+            .get(snapshot_id)
+            .await?
+            .context(ErrorMetadata::not_found(
+                "SnapshotNotFound",
+                "Requested snapshot not found",
+            ))?
+            .into_id_and_value();
+        let Export::Completed { expiration_ts, .. } = &mut export else {
+            anyhow::bail!(ErrorMetadata::bad_request(
+                "ExportNotCompleted",
+                "Can only delete completed exports",
+            ));
+        };
+        let now = u64::from(*self.tx.begin_timestamp());
+        if *expiration_ts > now {
+            *expiration_ts = now;
+            SystemMetadataModel::new_global(self.tx)
+                .replace(id, export.try_into()?)
+                .await?;
+        }
         Ok(())
     }
 

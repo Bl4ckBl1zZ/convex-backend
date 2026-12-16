@@ -4,12 +4,13 @@ import { Preview } from "@storybook/nextjs";
 import themeDecorator from "./themeDecorator";
 import { docsPageDecorator } from "./docsPageDecorator";
 import { commandPaletteDecorator } from "./commandPaletteDecorator";
-import { codeEditorDecorator } from "./codeEditorDecorator";
 import { configure, sb } from "storybook/test";
 
 // Register modules for mocking in stories
 // Note: paths must be relative to this file and include extensions for Node.js resolution
 sb.mock(import("dashboard/src/api/teams.ts"), { spy: true });
+sb.mock(import("dashboard/src/api/agents.ts"), { spy: true });
+sb.mock(import("dashboard/src/hooks/useWorkOS.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/projects.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/profile.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/deployments.ts"), { spy: true });
@@ -21,6 +22,7 @@ sb.mock(import("dashboard/src/hooks/useDeploymentPermissions.ts"), {
 });
 sb.mock(import("dashboard/src/api/invitations.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/workos.ts"), { spy: true });
+sb.mock(import("dashboard/src/api/integrationLinks.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/billing.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/accessTokens.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/legacyAdminKeys.ts"), { spy: true });
@@ -69,6 +71,12 @@ sb.mock(import("dashboard-common/src/lib/appMetrics.ts"), {
 sb.mock(import("dashboard-common/src/features/settings/lib/api.ts"), {
   spy: true,
 });
+sb.mock(import("dashboard-common/src/features/functionRunner/lib/client.ts"), {
+  spy: true,
+});
+sb.mock(import("dashboard-common/src/lib/usePrettyReadonlyCode.tsx"), {
+  spy: true,
+});
 sb.mock(import("dashboard/src/hooks/useStripe.ts"));
 // Do not mock dashboard-common/src/lib/deploymentContext.tsx: the mocked
 // namespace hands out copies of the React context objects it defines, so a
@@ -85,21 +93,6 @@ configure({ asyncUtilTimeout: 10_000 });
 const preview: Preview = {
   initialGlobals: {
     a11y: { manual: false },
-    codeEditor: "monaco",
-  },
-  globalTypes: {
-    codeEditor: {
-      description: "Code editor implementation",
-      toolbar: {
-        title: "Editor",
-        icon: "markup",
-        items: [
-          { value: "monaco", title: "Monaco" },
-          { value: "codemirror", title: "CodeMirror" },
-        ],
-        dynamicTitle: true,
-      },
-    },
   },
   parameters: {
     a11y: { test: "error" },
@@ -114,7 +107,6 @@ const preview: Preview = {
 
   decorators: [
     commandPaletteDecorator,
-    codeEditorDecorator,
     docsPageDecorator,
     themeDecorator({
       themes: {

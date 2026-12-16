@@ -1,20 +1,21 @@
 import * as Sentry from "@sentry/nextjs";
 import { DailyMetric, DailyPerTagMetrics } from "hooks/usageMetrics";
-import { Bar, Rectangle, ReferenceArea } from "recharts";
+import { Bar } from "recharts";
 import { ReactNode, useMemo } from "react";
 import groupBy from "lodash/groupBy";
 import sumBy from "lodash/sumBy";
 import { toNumericUTC } from "@common/lib/format";
 import { QuantityType } from "./lib/formatQuantity";
 import { UsageNoDataError } from "./TeamUsageError";
-import { DailyChart } from "./DailyChart";
+import { DailyChart, selectableBarProps, useChartDays } from "./DailyChart";
 import { InlineDetailList, InlineDetailItem } from "./InlineDetailList";
+import { usageCsv, useUsageCsvExport } from "./ExportCsvButton";
 
 // When there is only a data point, we have to set the bar width manually to make it appear (https://github.com/recharts/recharts/issues/3640).
 // This value has been measured manually on a desktop screen size, but it should also look good in other contexts where there is only one bar.
 const SINGLE_BAR_WIDTH = 91;
 
-const MS_IN_DAY = 24 * 60 * 60 * 1000;
+const BAR_COLOR_MAP = new Map([["value", "fill-chart-line-1"]]);
 
 export function UsageStackedBarChart({
   rows,
@@ -26,6 +27,8 @@ export function UsageStackedBarChart({
   selectedDate,
   setSelectedDate,
   note,
+  legendHeader,
+  striped = false,
 }: {
   rows: DailyPerTagMetrics[];
   categories: {
@@ -48,17 +51,20 @@ export function UsageStackedBarChart({
   selectedDate: number | null;
   setSelectedDate: (date: number | null) => void;
   note?: ReactNode;
+  /** The legend's name column header, e.g. "Type". */
+  legendHeader: string;
+  /** Stripes the legend and tooltip, for data-driven categories such as models. */
+  striped?: boolean;
 }) {
+  const { days, firstDataDay, lastDataDay } = useChartDays(rows);
   const chartData = useMemo(() => {
-    const filledData = [];
-    const dateSet = new Set(rows.map(({ ds }) => toNumericUTC(ds)));
+    const filledData: any[] = [];
 
-    // Find the range of dates
-    const minDate = Math.min(...Array.from(dateSet));
-    const maxDate = Math.max(...Array.from(dateSet));
-
-    // Fill in the missing dates
-    for (let date = minDate; date <= maxDate; date += MS_IN_DAY) {
+    for (const date of days) {
+      if (date < firstDataDay || date > lastDataDay) {
+        filledData.push({ dateNumeric: date });
+        continue;
+      }
       const row = rows.find(({ ds }) => toNumericUTC(ds) === date);
       filledData.push({
         dateNumeric: date,
@@ -85,12 +91,14 @@ export function UsageStackedBarChart({
     }
 
     return filledData;
-  }, [rows, categoryRenames, categories]);
+  }, [rows, categoryRenames, categories, days, firstDataDay, lastDataDay]);
 
   const totalByTag = useMemo(() => {
     if (isGauge) {
       // For gauge metrics (like storage), show the most recent day's value
-      const lastDay = chartData[chartData.length - 1];
+      const lastDay = chartData.find(
+        ({ dateNumeric }) => dateNumeric === lastDataDay,
+      );
       if (lastDay) {
         return Object.fromEntries(
           Object.keys(categories).map((tag) => [
@@ -108,7 +116,7 @@ export function UsageStackedBarChart({
         ),
       ).map(([tag, entries]) => [tag, sumBy(entries, (entry) => entry.value)]),
     );
-  }, [rows, categoryRenames, isGauge, chartData, categories]);
+  }, [rows, categoryRenames, isGauge, chartData, categories, lastDataDay]);
 
   // Items for the inline list: show per-category breakdown if multiple categories, single total otherwise
   const detailItems = useMemo((): InlineDetailItem[] => {
@@ -160,7 +168,30 @@ export function UsageStackedBarChart({
     [categories],
   );
 
-  if (!rows.some(({ metrics }) => metrics.some(({ value }) => value > 0))) {
+  const hasData = rows.some(({ metrics }) =>
+    metrics.some(({ value }) => value > 0),
+  );
+
+  useUsageCsvExport(
+    hasData
+      ? {
+          chartName: `by ${legendHeader}`,
+          firstDay: days[0],
+          lastDay: days[days.length - 1],
+          getCsv: () =>
+            usageCsv(
+              chartData,
+              [legendHeader],
+              Object.entries(categories)
+                .filter(([tag]) => showEmptyCategories || totalByTag[tag] > 0)
+                .map(([key, { name }]) => ({ key, pivotValues: [name] })),
+              quantityType,
+            ),
+        }
+      : null,
+  );
+
+  if (!hasData) {
     return <UsageNoDataError />;
   }
 
@@ -170,10 +201,10 @@ export function UsageStackedBarChart({
         <DailyChart
           data={chartData}
           quantityType={quantityType}
-          showCategoryInTooltip
           colorMap={colorMap}
           yAxisWidth={quantityType === "actionCompute" ? 80 : 60}
-          hideTooltip={selectedDate !== null}
+          selectedDate={selectedDate}
+          striped={striped}
         >
           {Object.entries(categories).map(([tag, { name, color }]) => (
             <Bar
@@ -184,43 +215,9 @@ export function UsageStackedBarChart({
               barSize={chartData.length === 1 ? SINGLE_BAR_WIDTH : undefined}
               isAnimationActive={false}
               stackId="stack"
-              style={{ cursor: "pointer" }}
-              onClick={(data: any) => {
-                if (data?.dateNumeric) {
-                  setSelectedDate(
-                    data.dateNumeric === selectedDate ? null : data.dateNumeric,
-                  );
-                }
-              }}
-              shape={(props: any) => {
-                const { dateNumeric, name: categoryName } = props;
-                if (
-                  typeof dateNumeric !== "number" ||
-                  typeof categoryName !== "string"
-                ) {
-                  Sentry.captureMessage(
-                    "Invalid props in stacked bar",
-                    "error",
-                  );
-                  return <Rectangle {...props} />;
-                }
-
-                const isDimmed =
-                  selectedDate !== null && selectedDate !== dateNumeric;
-
-                return <Rectangle {...props} opacity={isDimmed ? 0.3 : 1} />;
-              }}
+              {...selectableBarProps(selectedDate, setSelectedDate)}
             />
           ))}
-          {selectedDate !== null && (
-            <ReferenceArea
-              x1={selectedDate - MS_IN_DAY / 2}
-              x2={selectedDate + MS_IN_DAY / 2}
-              fill="currentColor"
-              fillOpacity={0.06}
-              ifOverflow="hidden"
-            />
-          )}
         </DailyChart>
       </div>
 
@@ -230,6 +227,9 @@ export function UsageStackedBarChart({
         items={detailItems}
         quantityType={quantityType}
         showZeroValues={showEmptyCategories}
+        nameHeader={legendHeader}
+        striped={striped}
+        valueHeader={isGauge ? "Latest" : "Total"}
       />
     </div>
   );
@@ -244,17 +244,16 @@ export function UsageBarChart({
   entity: string;
   quantityType?: QuantityType;
 }) {
+  const { days, firstDataDay, lastDataDay } = useChartDays(rows);
   // Sort rows and convert date to numeric values
   const chartData = useMemo(() => {
-    const filledData = [];
-    const dateSet = new Set(rows.map(({ ds }) => toNumericUTC(ds)));
+    const filledData: any[] = [];
 
-    // Find the range of dates
-    const minDate = Math.min(...Array.from(dateSet));
-    const maxDate = Math.max(...Array.from(dateSet));
-
-    // Fill in the missing dates
-    for (let date = minDate; date <= maxDate; date += MS_IN_DAY) {
+    for (const date of days) {
+      if (date < firstDataDay || date > lastDataDay) {
+        filledData.push({ dateNumeric: date });
+        continue;
+      }
       const row = rows.find(({ ds }) => toNumericUTC(ds) === date);
       filledData.push({
         dateNumeric: date,
@@ -263,24 +262,44 @@ export function UsageBarChart({
     }
 
     return filledData;
-  }, [rows]);
+  }, [rows, days, firstDataDay, lastDataDay]);
 
-  if (!rows.some(({ value }) => value > 0)) {
+  const hasData = rows.some(({ value }) => value > 0);
+
+  useUsageCsvExport(
+    hasData
+      ? {
+          chartName: entity,
+          firstDay: days[0],
+          lastDay: days[days.length - 1],
+          getCsv: () =>
+            usageCsv(
+              chartData,
+              [],
+              [{ key: "value", pivotValues: [] }],
+              quantityType,
+            ),
+        }
+      : null,
+  );
+
+  if (!hasData) {
     return <UsageNoDataError />;
   }
 
   return (
-    <div className="h-48 animate-fadeInFromLoading">
+    <div className="h-48">
       <DailyChart
         data={chartData}
         quantityType={quantityType}
+        colorMap={BAR_COLOR_MAP}
         yAxisWidth={quantityType === "actionCompute" ? 80 : 60}
       >
         <Bar
           dataKey="value"
           isAnimationActive={false}
-          className="fill-chart-line-1"
-          name={quantityType === "unit" ? entity : "bytes"}
+          className={BAR_COLOR_MAP.get("value")}
+          name={entity}
           barSize={chartData.length === 1 ? SINGLE_BAR_WIDTH : undefined}
           minPointSize={4}
         />

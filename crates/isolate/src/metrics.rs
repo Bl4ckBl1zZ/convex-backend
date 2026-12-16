@@ -6,7 +6,10 @@ use std::{
 
 use common::{
     components::ResolvedComponentFunctionPath,
-    types::UdfType,
+    types::{
+        UdfRuntime,
+        UdfType,
+    },
 };
 use deno_core::v8;
 use errors::ErrorMetadata;
@@ -94,11 +97,9 @@ pub(crate) enum RejectedBeforeExecutionReason {
 impl RejectedBeforeExecutionReason {
     fn error_metadata(self) -> ErrorMetadata {
         match self {
-            Self::ExpiredInQueue => ErrorMetadata::rejected_before_execution(
-                "ExpiredInQueue",
-                "Too many concurrent requests in a short period of time. Spread your requests out \
-                 over time or throttle them to avoid errors.",
-            ),
+            Self::ExpiredInQueue => {
+                ErrorMetadata::rejected_before_execution("ExpiredInQueue", NO_AVAILABLE_WORKERS)
+            },
             Self::PerClientWorkerOverloaded | Self::WorkerPoolOverloaded => {
                 ErrorMetadata::rejected_before_execution("WorkerOverloaded", NO_AVAILABLE_WORKERS)
             },
@@ -110,11 +111,9 @@ impl RejectedBeforeExecutionReason {
                 "InitialPermitTimeoutError",
                 "Timed out waiting for capacity to run this function",
             ),
-            Self::ExecuteQueueFull => ErrorMetadata::rejected_before_execution(
-                "ExecuteFullError",
-                "Too many concurrent requests in a short period of time. Spread your requests out \
-                 over time or throttle them to avoid errors.",
-            ),
+            Self::ExecuteQueueFull => {
+                ErrorMetadata::rejected_before_execution("ExecuteFullError", NO_AVAILABLE_WORKERS)
+            },
         }
     }
 }
@@ -139,11 +138,12 @@ pub fn execute_full_error() -> ErrorMetadata {
 register_convex_histogram!(
     UDF_SERVICE_REQUEST_SECONDS,
     "Time to service an UDF request",
-    &["status", "udf_type"]
+    &["status", "udf_type", "runtime"]
 );
-pub fn service_request_timer(udf_type: &UdfType) -> StatusTimer {
+pub fn service_request_timer(udf_type: &UdfType, runtime: UdfRuntime) -> StatusTimer {
     let mut t = StatusTimer::new(&UDF_SERVICE_REQUEST_SECONDS);
     t.add_label(udf_type.metric_label());
+    t.add_label(runtime.metric_label());
     t
 }
 
@@ -341,6 +341,32 @@ pub fn async_syscall_timer(op_name: &str) -> StatusTimer {
     t
 }
 
+register_convex_histogram!(
+    UDF_QUERY_PAGE_LENGTH_RATIO,
+    "Documents returned by a paginated query page divided by the number requested",
+    &["end_cursor", "page_status", "position"]
+);
+register_convex_counter!(
+    UDF_QUERY_PAGE_READ_BYTES,
+    "Bytes of documents read by paginated query pages",
+    &["end_cursor", "page_status", "position"]
+);
+pub fn log_query_page(
+    end_cursor: &'static str,
+    page_status: &'static str,
+    position: &'static str,
+    length_ratio: f64,
+    read_bytes: usize,
+) {
+    let labels = vec![
+        StaticMetricLabel::new("end_cursor", end_cursor),
+        StaticMetricLabel::new("page_status", page_status),
+        StaticMetricLabel::new("position", position),
+    ];
+    log_distribution_with_labels(&UDF_QUERY_PAGE_LENGTH_RATIO, length_ratio, labels.clone());
+    log_counter_with_labels(&UDF_QUERY_PAGE_READ_BYTES, read_bytes as u64, labels);
+}
+
 register_convex_counter!(
     UDF_UNAWAITED_OP_TOTAL,
     "Count of async syscalls/ops still pending when a function resolves",
@@ -363,22 +389,35 @@ pub fn log_source_map_failure(exception_message: &str, e: &anyhow::Error) {
     log_counter(&UDF_SOURCE_MAP_FAILURE_TOTAL, 1);
 }
 
-register_convex_counter!(UDF_USER_TIMEOUT_TOTAL, "Number of UDF user timeouts");
-pub fn log_user_timeout() {
-    log_counter(&UDF_USER_TIMEOUT_TOTAL, 1);
+register_convex_counter!(
+    UDF_USER_TIMEOUT_TOTAL,
+    "Number of UDF user timeouts",
+    &["runtime"]
+);
+pub fn log_user_timeout(runtime: UdfRuntime) {
+    log_counter_with_labels(&UDF_USER_TIMEOUT_TOTAL, 1, vec![runtime.metric_label()]);
 }
 
 register_convex_counter!(
     UDF_MODULE_EVALUATION_TIMEOUT_TOTAL,
-    "Number of UDFs whose modules timed out while evaluating"
+    "Number of UDFs whose modules timed out while evaluating",
+    &["runtime"]
 );
-pub fn log_module_evaluation_timeout() {
-    log_counter(&UDF_MODULE_EVALUATION_TIMEOUT_TOTAL, 1);
+pub fn log_module_evaluation_timeout(runtime: UdfRuntime) {
+    log_counter_with_labels(
+        &UDF_MODULE_EVALUATION_TIMEOUT_TOTAL,
+        1,
+        vec![runtime.metric_label()],
+    );
 }
 
-register_convex_counter!(UDF_SYSTEM_TIMEOUT_TOTAL, "Number of UDF system timeouts");
-pub fn log_system_timeout() {
-    log_counter(&UDF_SYSTEM_TIMEOUT_TOTAL, 1);
+register_convex_counter!(
+    UDF_SYSTEM_TIMEOUT_TOTAL,
+    "Number of UDF system timeouts",
+    &["runtime"]
+);
+pub fn log_system_timeout(runtime: UdfRuntime) {
+    log_counter_with_labels(&UDF_SYSTEM_TIMEOUT_TOTAL, 1, vec![runtime.metric_label()]);
 }
 
 register_convex_counter!(
@@ -764,25 +803,31 @@ pub fn log_component_get_user_identity(has_user_identity: bool) {
 register_convex_histogram!(
     USER_FUNCTION_EXECUTION_SECONDS,
     "Time running user code for a function in the isolate",
-    &["udf_type"]
+    &["udf_type", "runtime"]
 );
-pub fn log_user_function_execution_time(udf_type: UdfType, execution_time: Duration) {
+pub fn log_user_function_execution_time(
+    udf_type: UdfType,
+    runtime: UdfRuntime,
+    execution_time: Duration,
+) {
     log_distribution_with_labels(
         &USER_FUNCTION_EXECUTION_SECONDS,
         execution_time.as_secs_f64(),
-        vec![StaticMetricLabel::new(
-            "udf_type",
-            udf_type.to_lowercase_string(),
-        )],
+        vec![udf_type.metric_label(), runtime.metric_label()],
     );
 }
 
 register_convex_histogram!(
     USER_FUNCTION_SETUP_SECONDS,
-    "Time spent in a function setup phase excluding pauses"
+    "Time spent in a function setup phase excluding pauses",
+    &["runtime"]
 );
-pub(crate) fn log_user_function_setup_time(setup_time: Duration) {
-    log_distribution(&USER_FUNCTION_SETUP_SECONDS, setup_time.as_secs_f64());
+pub(crate) fn log_user_function_setup_time(runtime: UdfRuntime, setup_time: Duration) {
+    log_distribution_with_labels(
+        &USER_FUNCTION_SETUP_SECONDS,
+        setup_time.as_secs_f64(),
+        vec![runtime.metric_label()],
+    );
 }
 
 register_convex_counter!(

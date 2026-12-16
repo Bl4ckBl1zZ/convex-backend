@@ -149,6 +149,7 @@ use crate::{
     metrics::{
         async_syscall_timer,
         log_component_get_user_identity,
+        log_query_page,
         log_run_udf,
     },
 };
@@ -738,6 +739,7 @@ impl<RT: Runtime> DatabaseUdfSyscallProvider<RT> {
                         file_storage: self.file_storage.clone(),
                         module_loader: self.phase.module_loader().clone(),
                         deployment: self.deployment.clone(),
+                        udf_runtime: self.udf_runtime,
                     },
                     file_downloads: self.file_downloads.clone(),
                 },
@@ -1095,7 +1097,6 @@ fn request_metadata<RT: Runtime>(
     })?)
 }
 
-#[convex_macro::instrument_future]
 async fn count<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1142,7 +1143,6 @@ fn counts_as_missing(
         && !virtual_system_mapping.is_virtual_table(table)
 }
 
-#[convex_macro::instrument_future]
 async fn get_user_identity<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     _args: JsonValue,
@@ -1180,17 +1180,18 @@ async fn get_user_identity<RT: Runtime>(
 ///
 /// Not supported in queries (JWT creation involves the current time and query
 /// caching makes it too likely that an incorrect value would later be served).
-#[convex_macro::instrument_future]
 async fn sign_deployment_jwt<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
 ) -> anyhow::Result<Box<RawValue>> {
     match provider.udf_type {
         UdfType::Mutation | UdfType::Init => {},
+        // Only `Query` reaches this arm: actions and HTTP actions run in
+        // `ActionEnvironment`, which handles `1.0/signJwt` itself.
         UdfType::Query | UdfType::Action | UdfType::HttpAction => {
             anyhow::bail!(ErrorMetadata::bad_request(
                 "JwtSignInQuery",
-                "ctx.auth.signJwt() can't be called from a query. Call it from a mutation.",
+                "signJwt() can't be called from a query. Call it from a mutation or action.",
             ));
         },
     }
@@ -1212,7 +1213,7 @@ async fn sign_deployment_jwt<RT: Runtime>(
     Ok(serde_json::value::to_raw_value(&token)?)
 }
 
-/// The public keys that verify `ctx.auth.signJwt` tokens, the same JWKS that
+/// The public keys that verify `signJwt` tokens, the same JWKS that
 /// `/.well-known/jwks.json` serves. Unlike signing, this is allowed in
 /// queries: the keys are deployment state shared by every caller, not a fresh
 /// value like a token's `iat` and `exp`.
@@ -1223,7 +1224,6 @@ fn deployment_jwks<RT: Runtime>(
     Ok(serde_json::value::to_raw_value(&jwks)?)
 }
 
-#[convex_macro::instrument_future]
 async fn storage_generate_upload_url<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     _args: JsonValue,
@@ -1232,7 +1232,6 @@ async fn storage_generate_upload_url<RT: Runtime>(
     Ok(serde_json::value::to_raw_value(&post_url)?)
 }
 
-#[convex_macro::instrument_future]
 async fn storage_get_url_batch<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     batch_args: Vec<JsonValue>,
@@ -1272,7 +1271,6 @@ async fn storage_get_url_batch<RT: Runtime>(
     results.into_values().collect()
 }
 
-#[convex_macro::instrument_future]
 async fn storage_delete<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1293,7 +1291,6 @@ async fn storage_delete<RT: Runtime>(
     Ok(RawValue::NULL.to_owned())
 }
 
-#[convex_macro::instrument_future]
 async fn storage_store<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1357,7 +1354,6 @@ fn check_file_read_limits<RT: Runtime>(tx: &Transaction<RT>, size: usize) -> any
     Ok(())
 }
 
-#[convex_macro::instrument_future]
 async fn storage_get_batch<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     batch_args: Vec<JsonValue>,
@@ -1406,7 +1402,6 @@ async fn storage_get_batch<RT: Runtime>(
     results.into_values().collect()
 }
 
-#[convex_macro::instrument_future]
 async fn storage_get_metadata<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1449,7 +1444,6 @@ async fn storage_get_metadata<RT: Runtime>(
     Ok(serde_json::value::to_raw_value(&file_metadata)?)
 }
 
-#[convex_macro::instrument_future]
 async fn schedule<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1517,7 +1511,6 @@ async fn schedule<RT: Runtime>(
     Ok(serde_json::value::to_raw_value(&String::from(virtual_id))?)
 }
 
-#[convex_macro::instrument_future]
 async fn cancel_job<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1624,18 +1617,18 @@ async fn write_deployment_audit_log<RT: Runtime>(
     let metadata: ConvexObject = metadata_value.try_into()?;
 
     let event_obj = obj!("action" => args.action, "metadata" => metadata)?;
+    let event = DeploymentAuditLogEvent::try_from(event_obj)?;
+    if let DeploymentAuditLogEvent::Unknown { action, .. } = &event {
+        anyhow::bail!("action {action} unrecognized");
+    }
     DeploymentAuditLogModel::new(tx)
-        .insert(
-            vec![DeploymentAuditLogEvent::try_from(event_obj)?],
-            &request_metadata,
-        )
+        .insert(vec![event], &request_metadata)
         .await?;
 
     Ok(RawValue::NULL.to_owned())
 }
 
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 async fn insert<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1676,7 +1669,6 @@ async fn insert<RT: Runtime>(
 }
 
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 async fn shallow_merge<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1715,7 +1707,6 @@ async fn shallow_merge<RT: Runtime>(
 }
 
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 async fn replace<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1756,7 +1747,6 @@ async fn replace<RT: Runtime>(
 }
 
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 async fn query_batch<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     batch_args: Vec<AsyncRead>,
@@ -1935,7 +1925,6 @@ async fn query_batch<RT: Runtime>(
 }
 
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 async fn remove<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -1971,7 +1960,6 @@ async fn remove<RT: Runtime>(
     )?)
 }
 
-#[convex_macro::instrument_future]
 async fn run_udf<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -2225,7 +2213,6 @@ async fn read_page_from_query<RT: Runtime>(
 }
 
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 async fn query_page<RT: Runtime>(
     provider: &mut DatabaseUdfSyscallProvider<RT>,
     args: JsonValue,
@@ -2270,18 +2257,26 @@ async fn query_page<RT: Runtime>(
         ));
     }
 
+    let is_first_page = args.cursor.is_none();
     let start_cursor = args
         .cursor
         .map(|c| provider.key_broker.decrypt_cursor(c))
         .transpose()?;
 
-    let end_cursor = match args.end_cursor {
-        Some(end_cursor) => Some(provider.key_broker.decrypt_cursor(end_cursor)?),
-        None => provider.prev_journal.end_cursor.clone(),
+    let (end_cursor, end_cursor_source) = match args.end_cursor {
+        Some(end_cursor) => (
+            Some(provider.key_broker.decrypt_cursor(end_cursor)?),
+            "explicit",
+        ),
+        None if provider.prev_journal.end_cursor.is_some() => {
+            (provider.prev_journal.end_cursor.clone(), "journal")
+        },
+        None => (None, "none"),
     };
 
     let component = provider.phase.component()?;
     let tx = provider.phase.tx()?;
+    let read_bytes_before = tx.user_tx_read_size().total_document_size;
 
     let (
         page,
@@ -2308,9 +2303,10 @@ async fn query_page<RT: Runtime>(
         let page = page
             .into_iter()
             .map(|(doc, ts)| developer_document_to_json(tx, component.into(), &doc, ts))
-            .collect::<anyhow::Result<_>>()?;
+            .collect::<anyhow::Result<Vec<_>>>()?;
         (page, metadata)
     };
+    let read_bytes = tx.user_tx_read_size().total_document_size - read_bytes_before;
 
     let page_status = page_status.map(|s| s.as_str());
 
@@ -2337,6 +2333,24 @@ async fn query_page<RT: Runtime>(
             )
         );
         provider.next_journal.end_cursor = Some(cursor);
+        // Queries run by actions aren't client subscriptions, so their pages are
+        // never re-run or split.
+        if provider.context.is_root() {
+            let position = if is_first_page {
+                "first"
+            } else if is_done {
+                "last"
+            } else {
+                "middle"
+            };
+            log_query_page(
+                end_cursor_source,
+                page_status.unwrap_or("none"),
+                position,
+                page.len() as f64 / page_size as f64,
+                read_bytes,
+            );
+        }
     }
 
     #[derive(Serialize)]

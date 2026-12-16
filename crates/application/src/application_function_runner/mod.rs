@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use ::exports::interface::ExportProvider;
 use anyhow::Context;
 use async_trait::async_trait;
 use authentication::token_to_authorization_header;
@@ -43,9 +44,11 @@ use common::{
         APPLICATION_MAX_CONCURRENT_NODE_ACTIONS,
         APPLICATION_MAX_CONCURRENT_QUERIES,
         APPLICATION_MAX_CONCURRENT_V8_ACTIONS,
+        AWS_LAMBDA_TIMEOUT_BUFFER,
         AWS_STATIC_LAMBDA_MEMORY_LIMIT_MB,
         DEFAULT_APPLICATION_MAX_FUNCTION_CONCURRENCY,
         ISOLATE_MAX_USER_HEAP_SIZE,
+        NODE_ACTION_USER_TIMEOUT,
         UDF_EXECUTOR_OCC_INITIAL_BACKOFF,
         UDF_EXECUTOR_OCC_MAX_BACKOFF,
         UDF_EXECUTOR_OCC_MAX_RETRIES,
@@ -221,6 +224,7 @@ use self::metrics::{
 };
 use crate::{
     ai_gateway_jwt::AiGatewayJwtMinter,
+    analytics::analytics_result_json,
     application_function_runner::metrics::{
         function_run_timer,
         function_total_timer,
@@ -238,6 +242,10 @@ use crate::{
         FunctionExecutionLog,
         OutstandingFunctionState,
     },
+    integration_runtime_jwt::{
+        IntegrationRuntimeJwtMinter,
+        IntegrationRuntimeJwtSubject,
+    },
     source_map_cache::SourceMapCache,
     ActionError,
     ActionReturn,
@@ -249,7 +257,19 @@ use crate::{
 mod http_routing;
 mod metrics;
 
-static BUILD_DEPS_TIMEOUT: LazyLock<Duration> = LazyLock::new(|| Duration::from_secs(600));
+static BUILD_DEPS_UPLOAD_URL_TTL: LazyLock<Duration> = LazyLock::new(|| {
+    build_deps_upload_url_ttl(*NODE_ACTION_USER_TIMEOUT, *AWS_LAMBDA_TIMEOUT_BUFFER)
+});
+
+/// Upload happens at the end of the Lambda run, so the URL must outlive it.
+/// The 1680s floor covers 1530s Lambdas after a `NODE_ACTION_USER_TIMEOUT`
+/// rollback and stays under the 1800s `AWS_CREDENTIALS_REFRESH_MARGIN_SECS`.
+pub(crate) fn build_deps_upload_url_ttl(
+    user_timeout: Duration,
+    lambda_buffer: Duration,
+) -> Duration {
+    (user_timeout + lambda_buffer + Duration::from_secs(60)).max(Duration::from_secs(1680))
+}
 
 /// Wrapper for [IsolateClient]s and [FunctionRunner]s that determines where to
 /// route requests.
@@ -752,10 +772,10 @@ impl<RT: Runtime> Drop for RequestGuard<'_, RT> {
 /// v8 Actions are instead routed through the FunctionRouter and its
 /// FunctionRunner implementation.
 pub struct ApplicationFunctionRunner<RT: Runtime> {
-    runtime: RT,
+    pub(crate) runtime: RT,
     pub(crate) database: Database<RT>,
 
-    key_broker: KeyBroker,
+    pub(crate) key_broker: KeyBroker,
 
     isolate_functions: FunctionRouter<RT>,
     // Used for analyze, schema, etc.
@@ -772,7 +792,9 @@ pub struct ApplicationFunctionRunner<RT: Runtime> {
     default_system_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
     node_action_limiter: Limiter<RT>,
     ai_gateway_jwt_minter: Option<Arc<dyn AiGatewayJwtMinter>>,
-    deployment: DeploymentMetadata,
+    integration_runtime_jwt_minter: Option<Arc<dyn IntegrationRuntimeJwtMinter>>,
+    pub(crate) deployment: DeploymentMetadata,
+    pub(crate) export_provider: Arc<dyn ExportProvider<RT>>,
 }
 
 impl<RT: Runtime> ApplicationFunctionRunner<RT> {
@@ -790,7 +812,9 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
         default_system_env_vars: BTreeMap<EnvVarName, EnvVarValue>,
         cache: QueryCache,
         ai_gateway_jwt_minter: Option<Arc<dyn AiGatewayJwtMinter>>,
+        integration_runtime_jwt_minter: Option<Arc<dyn IntegrationRuntimeJwtMinter>>,
         deployment: DeploymentMetadata,
+        export_provider: Arc<dyn ExportProvider<RT>>,
     ) -> Self {
         let isolate_functions = FunctionRouter::new(
             function_runner,
@@ -831,7 +855,9 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
             default_system_env_vars,
             node_action_limiter,
             ai_gateway_jwt_minter,
+            integration_runtime_jwt_minter,
             deployment,
+            export_provider,
         }
     }
 
@@ -890,6 +916,66 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
                 project_id,
                 attribution,
                 request_id,
+            )
+            .await
+    }
+
+    /// Signs a `signJwt` token for `component` at wall-clock time.
+    /// The issuer is the deployment's `CONVEX_CLOUD_URL`, with any canonical
+    /// URL applied.
+    pub async fn sign_deployment_jwt(
+        &self,
+        identity: Identity,
+        component: ComponentId,
+        args: JsonValue,
+    ) -> anyhow::Result<String> {
+        let mut tx = self.database.begin(identity).await?;
+        let origin =
+            udf::deployment_jwt::deployment_origin(&mut tx, &self.default_system_env_vars).await?;
+        let signer = tx.must_component_path(component)?;
+        udf::deployment_jwt::mint(
+            self.key_broker.deployment_jwt_keys(),
+            &origin,
+            signer,
+            args,
+            self.runtime.system_time(),
+        )
+    }
+
+    pub async fn mint_integration_runtime_jwt(
+        &self,
+        identity: &Identity,
+        integration: &str,
+    ) -> anyhow::Result<String> {
+        match identity {
+            Identity::DeploymentAdmin(_) | Identity::ActingUser(..) => {
+                identity.require_operation(DeploymentOp::CreateIntegrationIdentityToken)?
+            },
+            Identity::System(_) | Identity::User(_) | Identity::Unknown(_) => {},
+        }
+        let mut tx = self.database.begin_system().await?;
+        self.bail_if_backend_not_running(&mut tx).await?;
+        let Some(minter) = self.integration_runtime_jwt_minter.as_ref() else {
+            anyhow::bail!(ErrorMetadata::bad_request(
+                "IntegrationTokenUnavailable",
+                format!(
+                    "Tokens for the \"{integration}\" integration aren't available on this \
+                     deployment because integrations are a Convex Cloud service."
+                ),
+            ));
+        };
+        let backend_info = BackendInfoModel::new(&mut tx).get().await?.context(
+            "Missing backend info for a deployment with an integration runtime JWT minter",
+        )?;
+        minter
+            .mint(
+                integration,
+                IntegrationRuntimeJwtSubject {
+                    deployment_name: self.deployment.name.clone(),
+                    team_id: backend_info.team,
+                    project_id: backend_info.project,
+                    deployment_type: backend_info.deployment_type,
+                },
             )
             .await
     }
@@ -1908,21 +1994,47 @@ impl<RT: Runtime> ApplicationFunctionRunner<RT> {
     ) -> anyhow::Result<Result<ExternalDepsPackage, JsError>> {
         let (object_key, upload_url) = self
             .modules_storage
-            .presigned_upload_url(*BUILD_DEPS_TIMEOUT)
+            .presigned_upload_url(*BUILD_DEPS_UPLOAD_URL_TTL)
             .await?;
         let request = BuildDepsRequest {
             deps: deps.clone(),
             upload_url,
         };
-        let build_deps_res = self.node_actions.build_deps(request).await?;
-        Ok(
-            build_deps_res.map(move |(digest, package_size)| ExternalDepsPackage {
-                storage_key: object_key,
-                sha256: digest,
-                deps,
-                package_size,
-            }),
-        )
+        let (digest, package_size) = match self.node_actions.build_deps(request).await? {
+            Ok(result) => result,
+            Err(js_error) => return Ok(Err(js_error)),
+        };
+        // `build_deps.ts` ignores the PUT status (e.g. an expired URL), so
+        // reject missing or truncated uploads before caching for later pushes.
+        let attributes = self
+            .modules_storage
+            .get_object_attributes(&object_key)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to verify external deps package {} in storage",
+                    &*object_key
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "External deps package {} was not uploaded to storage",
+                    &*object_key
+                )
+            })?;
+        anyhow::ensure!(
+            attributes.size == package_size.zipped_size_bytes as u64,
+            "External deps package {} has {} bytes in storage, expected {}",
+            &*object_key,
+            attributes.size,
+            package_size.zipped_size_bytes
+        );
+        Ok(Ok(ExternalDepsPackage {
+            storage_key: object_key,
+            sha256: digest,
+            deps,
+            package_size,
+        }))
     }
 
     #[fastrace::trace]
@@ -2337,6 +2449,17 @@ impl<RT: Runtime> ActionCallbacks for ApplicationFunctionRunner<RT> {
     }
 
     #[fastrace::trace]
+    async fn create_integration_runtime_token(
+        &self,
+        identity: Identity,
+        integration: String,
+        _request_id: RequestId,
+    ) -> anyhow::Result<String> {
+        self.mint_integration_runtime_jwt(&identity, &integration)
+            .await
+    }
+
+    #[fastrace::trace]
     async fn execute_query(
         &self,
         identity: Identity,
@@ -2595,6 +2718,17 @@ impl<RT: Runtime> ActionCallbacks for ApplicationFunctionRunner<RT> {
             )
             .await?;
         Ok(())
+    }
+
+    async fn analytics_query(
+        &self,
+        _identity: Identity,
+        sql: String,
+        parameters: Option<String>,
+        timeout_ms: Option<u64>,
+    ) -> anyhow::Result<JsonValue> {
+        let result = self.query_analytics(sql, parameters, timeout_ms).await?;
+        Ok(analytics_result_json(result))
     }
 
     async fn vector_search(

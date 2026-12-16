@@ -1,25 +1,32 @@
 import { Sheet } from "@ui/Sheet";
+import sortBy from "lodash/sortBy";
 import { Tooltip } from "@ui/Tooltip";
-import { Spinner } from "@ui/Spinner";
-import { formatBytes, formatNumberCompact } from "@common/lib/format";
-import { UsageSummaryRow } from "hooks/usageMetrics";
+import { HelpTooltip } from "@ui/HelpTooltip";
+import {
+  formatBytes,
+  formatNumberCompact,
+  toNumericUTC,
+} from "@common/lib/format";
+import {
+  summarizeDailyUsageOn,
+  type DailyMetricByProject,
+  type UsageSummaryRow,
+} from "hooks/usageMetrics";
 import { useLaunchDarkly } from "hooks/useLaunchDarkly";
 import { formatQuantity } from "./lib/formatQuantity";
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useMemo, useState } from "react";
 import { captureException } from "@sentry/nextjs";
 import { TeamEntitlementsResponse } from "generatedApi";
 
-import {
-  QuestionMarkCircledIcon,
-  CrossCircledIcon,
-  ChevronRightIcon,
-} from "@radix-ui/react-icons";
+import { CrossCircledIcon, ChevronRightIcon } from "@radix-ui/react-icons";
 import { cn } from "@ui/cn";
 import Link from "next/link";
 import { useRouter } from "next/router";
 import { Donut } from "@ui/Donut";
+import { Sparklines, SparklinesCurve } from "react-sparklines";
 import { Loading } from "@ui/Loading";
 import type { UsagePricing } from "./lib/usagePrices";
+import { UsageSkeletonBlock } from "./UsageChartSkeleton";
 import {
   getMultiPeriodUsageSpend,
   getUsageSpend,
@@ -30,6 +37,15 @@ import {
   formatSpend,
 } from "./lib/usageSpend";
 import type { PricedUsageState, UsageSpend } from "./lib/usageSpend";
+import {
+  DailySpendChart,
+  getDailySpendRows,
+  type DailySpendSeries,
+} from "./DailySpendChart";
+import {
+  UsageCsvExportContext,
+  useUsageCsvExportButton,
+} from "./ExportCsvButton";
 
 const BUSINESS_METRIC_TO_SECTION: Record<string, string> = {
   functionCalls: "functionCalls",
@@ -137,18 +153,18 @@ const businessSections: Section[] = [
     title: "Data Egress",
   },
   {
-    metric: "auditLogBandwidth",
-    format: formatBytes,
-    detail:
-      "The amount of audit log data egressed to your configured S3 bucket.",
-    title: "Audit Log Bandwidth",
-  },
-  {
     metric: "aiGatewayCost",
     format: (v: number) => formatQuantity(v, "currency"),
     detail: "Spend on Convex-managed AI models through the AI gateway",
     title: "AI Gateway",
     allOnDemand: true,
+  },
+  {
+    metric: "auditLogBandwidth",
+    format: formatBytes,
+    detail:
+      "The amount of audit log data egressed to your configured S3 bucket.",
+    title: "Audit Log Bandwidth",
   },
   {
     metric: "deploymentCount",
@@ -207,13 +223,6 @@ const selfServeSections: Section[] = [
     title: "Data Egress",
   },
   {
-    metric: "auditLogBandwidth",
-    format: formatBytes,
-    detail:
-      "The amount of audit log data egressed to your configured S3 bucket.",
-    title: "Audit Log Bandwidth",
-  },
-  {
     metric: "searchStorage",
     entitlement: "teamMaxVectorStorage",
     format: formatBytes,
@@ -242,12 +251,19 @@ const selfServeSections: Section[] = [
     title: "AI Gateway",
     allOnDemand: true,
   },
+  {
+    metric: "auditLogBandwidth",
+    format: formatBytes,
+    detail:
+      "The amount of audit log data egressed to your configured S3 bucket.",
+    title: "Audit Log Bandwidth",
+  },
 ];
 
 export function BusinessPlanSummary({
-  summary,
+  summary: periodSummary,
   error,
-  aiGatewayCost,
+  aiGatewayCost: periodAiGatewayCost,
   aiGatewayCostError,
   isBusinessPlan = true,
   entitlements,
@@ -258,6 +274,8 @@ export function BusinessPlanSummary({
   pricing = { status: "unavailable", reason: "unsupported-period" },
   isFiltered = false,
   pricedUsage = { status: "loading" },
+  showDailySpend = false,
+  aiGatewayCostByDay,
 }: {
   summary?: UsageSummaryRow[];
   error?: any;
@@ -273,19 +291,134 @@ export function BusinessPlanSummary({
   // Usage is filtered to a project or component.
   isFiltered?: boolean;
   pricedUsage?: PricedUsageState;
+  // Shows spend by day above the line items, which double as its legend.
+  showDailySpend?: boolean;
+  aiGatewayCostByDay?: DailyMetricByProject[];
 }) {
   const router = useRouter();
-  const { dashboardShowCashUsage } = useLaunchDarkly();
+  const { dashboardShowCashUsage, usageCsvExport } = useLaunchDarkly();
+  const { register: registerCsvExport, button: exportButton } =
+    useUsageCsvExportButton("Usage breakdown");
   const showSpend =
     dashboardShowCashUsage &&
     (pricing.status === "ready" || pricing.status === "loading");
   const activeSections = isBusinessPlan ? businessSections : selfServeSections;
   // Only show the audit log egress section for teams that can configure custom audit logs.
-  const visibleSections = activeSections.filter(
-    (section) =>
-      section.metric !== "auditLogBandwidth" ||
-      entitlements?.customAuditLogsInLogStreamsConfigEnabled === true,
+  const showAuditLogBandwidth =
+    entitlements?.customAuditLogsInLogStreamsConfigEnabled === true;
+  const visibleSections = useMemo(() => {
+    const sections = activeSections.filter(
+      (section) =>
+        section.metric !== "auditLogBandwidth" || showAuditLogBandwidth,
+    );
+    return showDailySpend ? sortMonthlyBilledLast(sections) : sections;
+  }, [activeSections, showAuditLogBandwidth, showDailySpend]);
+  const dailySpend = useMemo(
+    () =>
+      showDailySpend
+        ? getDailySpendRows(
+            pricedUsage,
+            aiGatewayCostByDay,
+            aiGatewayCostError !== undefined,
+            visibleSections
+              .map(({ metric }) => metric)
+              .filter((metric) => !isGaugeMetric(metric)),
+          )
+        : undefined,
+    [
+      showDailySpend,
+      pricedUsage,
+      aiGatewayCostByDay,
+      aiGatewayCostError,
+      visibleSections,
+    ],
   );
+  const dailySpendSeries = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const { metrics } of dailySpend?.days ?? []) {
+      for (const { tag, value } of metrics) {
+        totals.set(tag, (totals.get(tag) ?? 0) + value);
+      }
+    }
+    return visibleSections
+      .filter(({ metric }) => (totals.get(metric) ?? 0) > 0)
+      .map(
+        ({ metric, title }, index): DailySpendSeries => ({
+          metric,
+          name: title,
+          color: (index % 8) + 1,
+        }),
+      );
+  }, [dailySpend, visibleSections]);
+  const [selectedDate, setSelectedDate] = useState<number | null>(null);
+  // With a day selected in the chart, the rows show that day's usage and
+  // spend.
+  const selectedDay = useMemo(() => {
+    if (
+      !showDailySpend ||
+      selectedDate === null ||
+      pricedUsage.status !== "ready" ||
+      dailySpend === undefined
+    ) {
+      return undefined;
+    }
+    const isSelected = ({ ds }: { ds: string }) =>
+      toNumericUTC(ds) === selectedDate;
+    if (!dailySpend.days.some(isSelected)) return undefined;
+    return {
+      date: selectedDate,
+      summary: summarizeDailyUsageOn(
+        pricedUsage.summaries.flatMap(({ days }) => days ?? []),
+        new Date(selectedDate).toISOString().slice(0, 10),
+      ),
+      aiGatewayCost: aiGatewayCostByDay
+        ?.filter(isSelected)
+        .reduce((sum, { value }) => sum + value, 0),
+      spend: new Map(
+        dailySpend.days
+          .find(isSelected)
+          ?.metrics.map(({ tag, value }) => [tag, value]) ?? [],
+      ),
+    };
+  }, [
+    showDailySpend,
+    selectedDate,
+    pricedUsage,
+    dailySpend,
+    aiGatewayCostByDay,
+  ]);
+  // Each charted row's spend by day.
+  const dailyTrends = useMemo(() => {
+    if (pricedUsage.status !== "ready" || dailySpend === undefined) {
+      return undefined;
+    }
+    // Days without usage or spend still take their place in the trend.
+    const dates = [
+      ...new Set([
+        ...pricedUsage.summaries.flatMap(({ days }) =>
+          (days ?? []).map(({ ds }) => ds),
+        ),
+        ...dailySpend.days.map(({ ds }) => ds),
+      ]),
+    ].sort();
+    const spendByDay = new Map(
+      dailySpend.days.map(({ ds, metrics }) => [ds, metrics]),
+    );
+    return new Map(
+      dailySpendSeries.map(({ metric }) => [
+        metric,
+        dates.map((ds) =>
+          (spendByDay.get(ds) ?? [])
+            .filter(({ tag }) => tag === metric)
+            .reduce((sum, { value }) => sum + value, 0),
+        ),
+      ]),
+    );
+  }, [pricedUsage, dailySpend, dailySpendSeries]);
+  const summary = selectedDay ? selectedDay.summary : periodSummary;
+  const aiGatewayCost = selectedDay
+    ? selectedDay.aiGatewayCost
+    : periodAiGatewayCost;
   const sharesTeamSpend =
     isFiltered &&
     pricing.status === "ready" &&
@@ -323,8 +456,12 @@ export function BusinessPlanSummary({
   // column only for subscriptions.
   const showLedgerIncluded =
     ledgerHasIncludedUsage && (!isCurrentBillingPeriod || hasSubscription);
-  const showIncluded = (hasSubscription && !isFiltered) || showLedgerIncluded;
-  const showIncludedLimits = showEntitlements && isCurrentBillingPeriod;
+  // The included allowance applies to the whole period, so a single day shows
+  // only its usage.
+  const showIncluded =
+    !selectedDay && ((hasSubscription && !isFiltered) || showLedgerIncluded);
+  const showIncludedLimits =
+    !selectedDay && showEntitlements && isCurrentBillingPeriod;
 
   // Filtered included usage comes from per-period usage, so the Included
   // column waits for it too.
@@ -351,13 +488,21 @@ export function BusinessPlanSummary({
     showIncluded,
     showSpend,
   };
-  const gridColumns = columns.showIncluded
-    ? columns.showSpend
-      ? "grid-cols-[4fr_3fr_2fr_2fr_auto] sm:grid-cols-[4fr_3fr_3fr_2fr_auto]"
-      : "grid-cols-[4fr_3fr_2fr_auto] sm:grid-cols-[4fr_3fr_3fr_auto]"
-    : columns.showSpend
-      ? "grid-cols-[5fr_4fr_2fr_auto]"
-      : "grid-cols-[5fr_4fr_auto]";
+  const gridColumns = showDailySpend
+    ? columns.showIncluded
+      ? columns.showSpend
+        ? "grid-cols-[4fr_3fr_2fr_5rem_2fr_auto] sm:grid-cols-[4fr_3fr_3fr_5rem_2fr_auto]"
+        : "grid-cols-[4fr_3fr_2fr_5rem_auto] sm:grid-cols-[4fr_3fr_3fr_5rem_auto]"
+      : columns.showSpend
+        ? "grid-cols-[5fr_4fr_5rem_2fr_auto]"
+        : "grid-cols-[5fr_4fr_5rem_auto]"
+    : columns.showIncluded
+      ? columns.showSpend
+        ? "grid-cols-[4fr_3fr_2fr_2fr_auto] sm:grid-cols-[4fr_3fr_3fr_2fr_auto]"
+        : "grid-cols-[4fr_3fr_2fr_auto] sm:grid-cols-[4fr_3fr_3fr_auto]"
+      : columns.showSpend
+        ? "grid-cols-[5fr_4fr_2fr_auto]"
+        : "grid-cols-[5fr_4fr_auto]";
 
   // Deployment counts live on the summary rows but are team-wide (the gauge has
   // no project/component dimension we filter on), so sum across every row.
@@ -417,69 +562,119 @@ export function BusinessPlanSummary({
       className="animate-fadeInFromLoading overflow-hidden"
       padding={false}
     >
+      {showDailySpend && (
+        <>
+          <div className="flex flex-wrap items-center gap-2 border-b bg-background-secondary px-4 py-2 [&>h3]:mr-auto">
+            <h3 className="py-2">Usage Breakdown</h3>
+            {usageCsvExport && exportButton}
+          </div>
+          <div className="border-b px-4 pt-4 pb-2">
+            <UsageCsvExportContext.Provider value={registerCsvExport}>
+              <DailySpendChart
+                spend={dailySpend}
+                error={
+                  !!error ||
+                  pricing.status === "error" ||
+                  pricedUsage.status === "error"
+                }
+                series={dailySpendSeries}
+                selectedDate={selectedDay?.date ?? null}
+                setSelectedDate={setSelectedDate}
+                unavailable={visibleSections
+                  .filter(({ metric }) =>
+                    dailySpend?.unavailable.includes(metric),
+                  )
+                  .map(({ title }) => title)}
+              />
+            </UsageCsvExportContext.Provider>
+          </div>
+        </>
+      )}
       {/* Rows are subgrids of one shared grid, so a wide value in any row
-          widens its column for every row instead of shifting just its own. */}
-      <div className={cn("grid gap-x-2 gap-y-1 overflow-x-clip", gridColumns)}>
+          widens its column for every row instead of shifting just its own.
+          Safari keeps auto-sized rows at their old height when the viewport
+          shrinks and their subgrid cells wrap; min-content rows resize. */}
+      <div
+        className={cn(
+          "grid auto-rows-min gap-x-2 gap-y-1 overflow-x-clip",
+          gridColumns,
+        )}
+      >
         <div className="col-span-full grid grid-cols-subgrid items-center rounded-t border-b px-4 py-2 text-sm text-content-secondary">
-          <div>Resource</div>
+          {showDailySpend ? (
+            <div className="flex items-center gap-2">
+              <span className="size-2.5 shrink-0" />
+              Resource
+            </div>
+          ) : (
+            <div>Resource</div>
+          )}
           <div>
             {columns.showIncluded ? (
-              <div className="flex items-center gap-1">
-                Included{" "}
-                <Tooltip
-                  tip={
-                    isFiltered
-                      ? "This selection's share of the usage within the included limits of your plan. Included usage is shared across the team, so it is split in proportion to usage in each deployment class and region."
-                      : "The amount of usage used within the included limits of your plan."
-                  }
-                  side="right"
-                  className="hidden sm:block"
-                >
-                  <QuestionMarkCircledIcon />
-                </Tooltip>
-              </div>
+              <LabelWithTip
+                label="Included"
+                tip={
+                  isFiltered
+                    ? "This selection's share of the usage within the included limits of your plan. Included usage is shared across the team, so it is split in proportion to usage in each deployment class and region."
+                    : "The amount of usage used within the included limits of your plan."
+                }
+                hideTipOnMobile
+              />
             ) : (
               "Usage"
             )}
           </div>
           {columns.showIncluded && (
-            <div className="flex items-center gap-1">
-              On-demand{" "}
-              <Tooltip
-                tip="Usage beyond your plan's included limits."
-                side="right"
-                className="hidden sm:block"
-              >
-                <QuestionMarkCircledIcon />
-              </Tooltip>
-            </div>
+            <LabelWithTip
+              label="On-demand"
+              tip="Usage beyond your plan's included limits."
+              hideTipOnMobile
+            />
           )}
+          {showDailySpend && <div />}
           {columns.showSpend && (
-            <div className="flex items-center gap-1">
-              Spend
-              <Tooltip
-                tip={
-                  sharesTeamSpend
-                    ? "Included usage is shared across the team, so filtered usage is credited with a share of it in proportion to its usage in each deployment class and region. Storage metrics show estimated monthly prices based on the most recent usage in the selected period."
-                    : "Usage is rounded up to the nearest whole unit before calculating spend. Storage and deployment metrics show estimated monthly prices based on the most recent usage in the selected period."
-                }
-                side="right"
-              >
-                <QuestionMarkCircledIcon />
-              </Tooltip>
-            </div>
+            <LabelWithTip
+              label="Spend"
+              tip={
+                sharesTeamSpend
+                  ? "Included usage is shared across the team, so filtered usage is credited with a share of it in proportion to its usage in each deployment class and region. Storage metrics show estimated monthly prices based on the most recent usage in the selected period."
+                  : "Usage is rounded up to the nearest whole unit before calculating spend. Storage and deployment metrics show estimated monthly prices based on the most recent usage in the selected period."
+              }
+            />
           )}
           <span className="invisible flex items-center gap-1 text-xs">
-            <span className="hidden whitespace-nowrap sm:inline">
-              View breakdown by day
-            </span>
+            {!showDailySpend && (
+              <span className="hidden whitespace-nowrap sm:inline">
+                View breakdown by day
+              </span>
+            )}
             <ChevronRightIcon className="size-4" />
           </span>
         </div>
         {error ? (
           <PlanSummaryError />
         ) : !aggregated || !layoutDecided ? (
-          <PlanSummaryLoading />
+          visibleSections.map((section) => (
+            <div
+              key={section.metric}
+              className={cn(
+                "col-span-full grid grid-cols-subgrid items-center px-4",
+                showDailySpend ? "min-h-8 py-1" : "min-h-10 py-2",
+              )}
+            >
+              <div className="flex items-center gap-2">
+                {showDailySpend && <span className="size-2.5 shrink-0" />}
+                <UsageSkeletonBlock className="h-4 w-32" />
+              </div>
+              <UsageSkeletonBlock className="h-4 w-16" />
+              {columns.showIncluded && (
+                <UsageSkeletonBlock className="h-4 w-12" />
+              )}
+              {showDailySpend && <span />}
+              {columns.showSpend && <UsageSkeletonBlock className="h-4 w-12" />}
+              <span className="size-4" />
+            </div>
+          ))
         ) : (
           visibleSections.map((section, index) => {
             const sectionId = sectionToRoute[section.metric];
@@ -568,104 +763,145 @@ export function BusinessPlanSummary({
                         includedAmount: 0,
                         missingDimensions: [],
                       }
-                  : isGauge && !isFiltered
-                    ? getUsageSpend(
-                        summary,
-                        section.metric,
-                        pricing.periods.at(-1)?.period,
-                      )
-                    : isGauge
+                  : selectedDay
+                    ? {
+                        amount: selectedDay.spend.get(section.metric) ?? 0,
+                        includedAmount: 0,
+                        missingDimensions: [],
+                      }
+                    : isGauge && !isFiltered
                       ? getUsageSpend(
-                          latestPricedUsage?.summary,
+                          summary,
                           section.metric,
-                          latestPricedUsage?.period,
-                          latestPricedUsage?.teamSummary,
+                          pricing.periods.at(-1)?.period,
                         )
-                      : pricedUsage.status === "ready"
-                        ? getMultiPeriodUsageSpend(
-                            pricedUsage.summaries,
+                      : isGauge
+                        ? getUsageSpend(
+                            latestPricedUsage?.summary,
                             section.metric,
+                            latestPricedUsage?.period,
+                            latestPricedUsage?.teamSummary,
                           )
-                        : undefined
+                        : pricedUsage.status === "ready"
+                          ? getMultiPeriodUsageSpend(
+                              pricedUsage.summaries,
+                              section.metric,
+                            )
+                          : undefined
                 : undefined;
 
             return (
               <div
                 key={index}
-                className="group relative col-span-full grid min-h-10 grid-cols-subgrid items-center rounded-sm px-4 py-2 text-left transition-colors focus-within:bg-background-primary hover:bg-background-primary"
+                className={cn(
+                  "group relative col-span-full grid grid-cols-subgrid items-center rounded-sm px-4 text-left transition-colors focus-within:bg-background-primary hover:bg-background-primary",
+                  showDailySpend ? "min-h-8 py-1" : "min-h-10 py-2",
+                )}
               >
-                <div className="flex items-center gap-2">
+                {showDailySpend ? (
+                  <div className="flex items-center gap-2">
+                    <SeriesDot
+                      series={dailySpendSeries.find(
+                        ({ metric }) => metric === section.metric,
+                      )}
+                      noUsage={metric === 0 && !aiCostPending && !aiCostFailed}
+                      monthly={
+                        isGaugeMetric(section.metric)
+                          ? section.metric === "deploymentCount"
+                            ? "Deployment"
+                            : "Storage"
+                          : undefined
+                      }
+                    />
+                    <LabelWithTip
+                      label={section.title}
+                      tip={section.detail}
+                      hideTipOnMobile
+                      className="animate-fadeInFromLoading text-sm"
+                    />
+                  </div>
+                ) : (
+                  <LabelWithTip
+                    label={section.title}
+                    tip={section.detail}
+                    hideTipOnMobile
+                    className="animate-fadeInFromLoading text-sm"
+                  />
+                )}
+                <div className="flex animate-fadeInFromLoading items-center gap-2">
                   {showIncludedLimits &&
                     (entitlement !== undefined ? (
                       <Tooltip
                         aria-label={`${section.title} included usage`}
                         side="bottom"
                         tip={`Your team has used ${(100 * (displayedUsage / entitlement)).toFixed(2)}% of the included amount of ${section.title}.`}
-                        className="relative z-10 flex animate-fadeInFromLoading items-center rounded-sm focus-visible:ring-2 focus-visible:ring-border-selected"
+                        className="relative z-10 flex items-center rounded-sm focus-visible:ring-2 focus-visible:ring-border-selected"
                       >
                         <Donut current={displayedUsage} max={entitlement} />
                       </Tooltip>
                     ) : (
-                      // Keep sections without an included limit aligned with
+                      // Keep values without an included limit aligned with
                       // the gauged ones.
-                      <div className="hidden size-6 sm:block" />
+                      <div className="hidden size-6 shrink-0 sm:block" />
                     ))}
-                  <SectionLabel title={section.title} detail={section.detail} />
-                </div>
-                <div className="animate-fadeInFromLoading">
-                  {unavailableWhenFiltered ||
-                  (showIncluded &&
-                    (section.allOnDemand ||
-                      (showLedgerIncluded &&
-                        includedAmount === undefined &&
-                        section.metric !== "deploymentCount"))) ? (
-                    <EmptyValue />
-                  ) : aiCostFailed ? (
-                    <span className="text-content-secondary">Unavailable</span>
-                  ) : aiCostPending ? (
-                    <Loading fullHeight={false} className="h-4 w-16" />
-                  ) : showIncluded &&
-                    displayedUsage === 0 &&
-                    !(showIncludedLimits && entitlement !== undefined) ? (
-                    // "0 / limit" reads fine next to a cap, but a bare zero
-                    // looks like missing data.
-                    <EmptyValue />
-                  ) : (
-                    <span>
-                      {section.format(displayedUsage)}
-                      {section.suffix &&
-                        (!showIncludedLimits ? ` ${section.suffix}` : "")}
-                    </span>
-                  )}
-                  {showIncludedLimits &&
-                    entitlement !== undefined &&
-                    !unavailableWhenFiltered && (
-                      <span>
-                        {" "}
-                        / {section.format(entitlement)}
-                        {section.suffix ? ` ${section.suffix}` : ""}
-                      </span>
-                    )}
-                  {section.metric === "deploymentCount" &&
-                    !unavailableWhenFiltered &&
-                    isBusinessPlan &&
-                    pausedDeploymentCount !== undefined &&
-                    idleDeploymentCount !== undefined && (
+                  <div>
+                    {unavailableWhenFiltered ||
+                    (showIncluded &&
+                      (section.allOnDemand ||
+                        (showLedgerIncluded &&
+                          includedAmount === undefined &&
+                          section.metric !== "deploymentCount"))) ? (
+                      <EmptyValue />
+                    ) : aiCostFailed ? (
                       <span className="text-content-secondary">
-                        {" "}
-                        (
-                        {formatNumberCompact(
-                          Math.max(
-                            displayedUsage -
-                              pausedDeploymentCount -
-                              idleDeploymentCount,
-                            0,
-                          ),
-                        )}{" "}
-                        active · {formatNumberCompact(idleDeploymentCount)} idle
-                        · {formatNumberCompact(pausedDeploymentCount)} paused)
+                        Unavailable
+                      </span>
+                    ) : aiCostPending ? (
+                      <Loading fullHeight={false} className="h-4 w-16" />
+                    ) : showIncluded &&
+                      displayedUsage === 0 &&
+                      !(showIncludedLimits && entitlement !== undefined) ? (
+                      // "0 / limit" reads fine next to a cap, but a bare zero
+                      // looks like missing data.
+                      <EmptyValue />
+                    ) : (
+                      <span>
+                        {section.format(displayedUsage)}
+                        {section.suffix &&
+                          (!showIncludedLimits ? ` ${section.suffix}` : "")}
                       </span>
                     )}
+                    {showIncludedLimits &&
+                      entitlement !== undefined &&
+                      !unavailableWhenFiltered && (
+                        <span>
+                          {" "}
+                          / {section.format(entitlement)}
+                          {section.suffix ? ` ${section.suffix}` : ""}
+                        </span>
+                      )}
+                    {section.metric === "deploymentCount" &&
+                      !unavailableWhenFiltered &&
+                      isBusinessPlan &&
+                      pausedDeploymentCount !== undefined &&
+                      idleDeploymentCount !== undefined && (
+                        <span className="text-content-secondary">
+                          {" "}
+                          (
+                          {formatNumberCompact(
+                            Math.max(
+                              displayedUsage -
+                                pausedDeploymentCount -
+                                idleDeploymentCount,
+                              0,
+                            ),
+                          )}{" "}
+                          active · {formatNumberCompact(idleDeploymentCount)}{" "}
+                          idle · {formatNumberCompact(pausedDeploymentCount)}{" "}
+                          paused)
+                        </span>
+                      )}
+                  </div>
                 </div>
                 {showIncluded && (
                   <div className="animate-fadeInFromLoading">
@@ -692,11 +928,26 @@ export function BusinessPlanSummary({
                     )}
                   </div>
                 )}
+                {showDailySpend && (
+                  <div className="animate-fadeInFromLoading">
+                    {!unavailableWhenFiltered && (
+                      <Trend
+                        values={dailyTrends?.get(section.metric)}
+                        series={dailySpendSeries.find(
+                          ({ metric }) => metric === section.metric,
+                        )}
+                      />
+                    )}
+                  </div>
+                )}
                 {showSpend && (
                   <div className="animate-fadeInFromLoading tabular-nums">
                     {unavailableWhenFiltered ||
                     section.noOnDemand ||
-                    unpricedWithoutUsage ? (
+                    unpricedWithoutUsage ||
+                    (selectedDay &&
+                      (isGauge ||
+                        dailySpend?.unavailable.includes(section.metric))) ? (
                       <EmptyValue />
                     ) : aiCostFailed || pricedSummaryFailed ? (
                       <span className="text-content-secondary">
@@ -723,11 +974,18 @@ export function BusinessPlanSummary({
                   href={linkHref}
                   shallow
                   aria-label={`View ${section.title} breakdown by day`}
-                  className="flex items-center gap-1 text-xs text-content-secondary group-hover:text-content-primary after:absolute after:inset-0 after:rounded-sm focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-border-selected"
+                  className={cn(
+                    "flex items-center gap-1 text-xs group-hover:text-content-primary after:absolute after:inset-0 after:rounded-sm focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-border-selected",
+                    showDailySpend
+                      ? "text-content-tertiary"
+                      : "text-content-secondary",
+                  )}
                 >
-                  <span className="hidden whitespace-nowrap opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 sm:inline">
-                    View breakdown by day
-                  </span>
+                  {!showDailySpend && (
+                    <span className="hidden whitespace-nowrap opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 sm:inline">
+                      View breakdown by day
+                    </span>
+                  )}
                   <ChevronRightIcon className="size-4" />
                 </Link>
               </div>
@@ -736,6 +994,81 @@ export function BusinessPlanSummary({
         )}
       </div>
     </Sheet>
+  );
+}
+
+// The chart leaves out monthly-billed metrics, so they're grouped last:
+// storage, then deployments.
+function sortMonthlyBilledLast(sections: Section[]): Section[] {
+  return sortBy(sections, ({ metric }) =>
+    !isGaugeMetric(metric) ? 0 : metric === "deploymentCount" ? 2 : 1,
+  );
+}
+
+// The row's color in the spend chart. Rows that aren't charted because they
+// have no usage or bill monthly get a hollow circle. Other rows without spend
+// keep the space so labels stay aligned.
+function SeriesDot({
+  series,
+  noUsage,
+  monthly,
+}: {
+  series?: DailySpendSeries;
+  noUsage: boolean;
+  monthly?: "Storage" | "Deployment";
+}) {
+  if (noUsage || monthly) {
+    return (
+      <Tooltip
+        tip={
+          noUsage
+            ? "No usage in this period."
+            : `${monthly} cost estimates aren't reflected in the chart.`
+        }
+        side="right"
+        className="relative z-10 flex rounded-full focus-visible:ring-2 focus-visible:ring-border-selected"
+      >
+        <span className="size-2.5 shrink-0 rounded-full border border-content-tertiary" />
+      </Tooltip>
+    );
+  }
+  if (!series) {
+    return <span className="size-2.5 shrink-0" />;
+  }
+  return (
+    <span
+      className="size-2.5 shrink-0 rounded-full"
+      style={{ background: `var(--color-chart-line-${series.color})` }}
+    />
+  );
+}
+
+// Rows without a series in the chart have no trend.
+function Trend({
+  values,
+  series,
+}: {
+  values: number[] | undefined;
+  series: DailySpendSeries | undefined;
+}) {
+  if (values === undefined || series === undefined) return null;
+  return (
+    <div style={{ color: `var(--color-chart-line-${series.color})` }}>
+      <Sparklines
+        data={values}
+        width={64}
+        height={20}
+        svgWidth={64}
+        svgHeight={20}
+        margin={2}
+        min={0}
+      >
+        <SparklinesCurve
+          color="currentColor"
+          style={{ fill: "none", strokeWidth: 1.5 }}
+        />
+      </Sparklines>
+    </div>
   );
 }
 
@@ -800,36 +1133,39 @@ function PlanSummaryError() {
   );
 }
 
-function PlanSummaryLoading() {
-  return (
-    <div className="col-span-full flex h-100 items-center justify-center p-4">
-      <div className="flex items-center justify-center">
-        <Spinner className="size-12" />
-      </div>
-    </div>
-  );
-}
-
-function SectionLabel({
-  detail,
-  title,
+// The help icon trails the label's last word as inline content, so a label
+// that wraps keeps the icon at the end of its last line.
+function LabelWithTip({
+  label,
+  tip,
+  hideTipOnMobile = false,
+  className,
 }: {
-  detail?: ReactNode;
-  title: string;
+  label: string;
+  tip?: ReactNode;
+  hideTipOnMobile?: boolean;
+  className?: string;
 }) {
+  if (tip === null || tip === undefined) {
+    return <p className={className}>{label}</p>;
+  }
+  const lastWordStart = label.lastIndexOf(" ") + 1;
   return (
-    <p className="flex animate-fadeInFromLoading items-center text-sm">
-      {title}
-      {detail !== null && detail !== undefined ? (
-        <Tooltip
-          aria-label={`${title} details`}
-          tip={detail}
-          side="right"
-          className="relative z-10 hidden rounded-sm focus-visible:ring-2 focus-visible:ring-border-selected sm:block"
+    <p className={className}>
+      {label.slice(0, lastWordStart)}
+      <span className="whitespace-nowrap">
+        {label.slice(lastWordStart)}
+        <HelpTooltip
+          aria-label={`${label} details`}
+          tipSide="right"
+          className={cn(
+            "relative z-10 ml-1 inline-flex align-[-0.125em]",
+            hideTipOnMobile && "hidden sm:inline-flex",
+          )}
         >
-          <QuestionMarkCircledIcon className="ml-1" />
-        </Tooltip>
-      ) : null}
+          {tip}
+        </HelpTooltip>
+      </span>
     </p>
   );
 }

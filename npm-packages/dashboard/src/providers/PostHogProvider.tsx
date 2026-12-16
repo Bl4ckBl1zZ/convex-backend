@@ -1,3 +1,4 @@
+import { maskReplayText } from "@common/lib/sessionReplay";
 import { useProfile } from "api/profile";
 import { useCurrentTeam } from "api/teams";
 import posthog from "posthog-js";
@@ -38,11 +39,15 @@ export function PostHogProvider({
       // Capture pageviews for initial load and client-side route changes.
       // See https://posthog.com/tutorials/single-page-app-pageviews
       capture_pageview: "history_change",
+      respect_dnt: true,
       mask_all_text: true,
       mask_all_element_attributes: true,
       session_recording: {
         recordHeaders: false,
         maskTextSelector: "*", // Masks all text elements (not including inputs)
+        // Records the text of containers marked as safe, e.g. integration
+        // setup steps. See `@common/lib/sessionReplay`.
+        maskTextFn: maskReplayText,
         maskAllInputs: true, // Masks all input elements
       },
       loaded() {

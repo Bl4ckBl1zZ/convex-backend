@@ -1,3 +1,4 @@
+import { unmaskInReplays } from "@common/lib/sessionReplay";
 import React, { useContext } from "react";
 import { LocalDevCallout } from "@common/elements/LocalDevCallout";
 import { Sheet } from "@ui/Sheet";
@@ -38,7 +39,7 @@ export function Integrations({
   >["data"];
   onAddedIntegration?: (kind: string) => void;
 }) {
-  const { workosIntegrationEnabled, s3ExportIntegrationEnabled } = useContext(
+  const { workosIntegrationEnabled, isSelfHosted } = useContext(
     DeploymentInfoContext,
   );
   const { useIsOperationAllowed } = useContext(PermissionsContext);
@@ -82,22 +83,9 @@ export function Integrations({
       } as ExceptionReportingIntegration;
     });
 
-  // Analytics export destinations live in the same table as log streams, but are
-  // gated on the streaming export entitlement rather than log streaming, and
-  // each destination rolls out behind its own flag.
-  const analyticsIntegrationEnabled: Record<
-    AnalyticsIntegration["kind"],
-    boolean
-  > = {
-    s3Export: s3ExportIntegrationEnabled,
-  };
   const analyticsIntegrations: AnalyticsIntegration[] =
     ANALYTICS_INTEGRATIONS.filter(
-      // A destination configured before its flag was turned back off stays
-      // listed, so it can still be edited or deleted.
-      (kind) =>
-        analyticsIntegrationEnabled[kind] ||
-        configuredIntegrationsMap[kind] !== undefined,
+      (kind) => !isSelfHosted || configuredIntegrationsMap[kind] !== undefined,
     ).map(
       (kind) =>
         ({
@@ -162,7 +150,7 @@ export function Integrations({
 
   return (
     <div className="flex flex-col gap-4">
-      <Sheet className="flex flex-col gap-4">
+      <Sheet className="flex flex-col gap-4" {...unmaskInReplays}>
         <div className="flex flex-col gap-2">
           <h3>Integrations</h3>
           <div className="max-w-prose text-sm">
@@ -187,7 +175,6 @@ export function Integrations({
                   ? streamingExportIntegrationUnavailableReason
                   : logIntegrationUnvaliableReason
               }
-              teamSlug={team?.slug}
               onAddedIntegration={onAddedIntegration}
               writeDisabled={!canWriteIntegrations}
               writeDisabledTip={integrationWriteTip}
@@ -205,7 +192,6 @@ export function Integrations({
               key={i}
               integration={{ kind: i }}
               unavailableReason={streamingExportIntegrationUnavailableReason}
-              teamSlug={team?.slug}
               onAddedIntegration={onAddedIntegration}
               writeDisabled={!canWriteIntegrations}
               writeDisabledTip={integrationWriteTip}
@@ -216,7 +202,6 @@ export function Integrations({
               key={i}
               integration={{ kind: i }}
               unavailableReason={null}
-              teamSlug={team?.slug}
               onAddedIntegration={onAddedIntegration}
             />
           ))}

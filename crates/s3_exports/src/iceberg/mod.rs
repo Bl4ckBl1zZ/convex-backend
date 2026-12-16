@@ -32,9 +32,26 @@ use parquet_iceberg::file::properties::WriterProperties;
 use value::ConvexObject;
 
 pub mod columns;
+mod fold;
 mod names;
+mod replace;
 mod writer;
+pub use fold::{
+    fold,
+    FoldOptions,
+    FoldProgress,
+    FoldStats,
+};
+pub use names::current_view_of;
+pub(crate) use names::{
+    current_view_name,
+    folded_name,
+};
 pub use writer::{
+    Coverage,
+    CurrentTable,
+    FoldSchedule,
+    Folded,
     IcebergChangeWriter,
     S3Destination,
     SourceTable,

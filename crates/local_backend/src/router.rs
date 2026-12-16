@@ -33,6 +33,7 @@ use common::{
     },
 };
 use http::{
+    header,
     Method,
     StatusCode,
 };
@@ -84,26 +85,30 @@ use crate::{
     deploy_config2,
     deployment_jwks::deployment_jwks,
     environment_variables::{
+        legacy_update_environment_variables,
         list_environment_variables,
         platform_router,
-        update_environment_variables,
     },
     http_actions::http_action_handler,
     logs::{
+        recent_errors,
         stream_function_logs,
         stream_udf_execution,
     },
     node_action_callbacks::{
         action_callbacks_middleware,
+        analytics_query,
         audit_log,
         cancel_developer_job,
         create_function_handle,
+        create_integration_runtime_token,
         create_service_token,
         get_service_url,
         internal_action_post,
         internal_mutation_post,
         internal_query_post,
         schedule_job,
+        sign_jwt,
         storage_delete,
         storage_generate_upload_url,
         storage_get_metadata,
@@ -121,6 +126,7 @@ use crate::{
     },
     snapshot_export::{
         cancel_export,
+        delete_export,
         get_zip_export,
         request_zip_export,
         request_zip_export_token,
@@ -308,7 +314,10 @@ pub fn router(st: LocalAppState) -> Router {
     let dashboard_routes = common_dashboard_routes()
         .merge(local_only_dashboard_routes)
         // Environment variable routes
-        .route("/update_environment_variables", post(update_environment_variables))
+        .route(
+            "/update_environment_variables",
+            post(legacy_update_environment_variables),
+        )
         .route("/list_environment_variables", get(list_environment_variables))
         // Canonical URL routes
         .route("/update_canonical_url", post(update_canonical_url))
@@ -355,6 +364,7 @@ pub fn router(st: LocalAppState) -> Router {
         .route("/schema_state/{schema_id}", get(schema_state))
         .route("/stream_udf_execution", get(stream_udf_execution))
         .route("/stream_function_logs", get(stream_function_logs))
+        .route("/recent_errors", get(recent_errors))
         .merge(import_routes())
         .layer(cli_cors());
 
@@ -363,6 +373,7 @@ pub fn router(st: LocalAppState) -> Router {
         .route("/zip/{id}", get(get_zip_export))
         .route("/zip/{id}/token", post(request_zip_export_token))
         .route("/set_expiration/{snapshot_id}", post(set_export_expiration))
+        .route("/delete/{snapshot_id}", post(delete_export))
         .route("/cancel/{snapshot_id}", post(cancel_export));
 
     let (platform_routes, platform_openapi) =
@@ -374,6 +385,7 @@ pub fn router(st: LocalAppState) -> Router {
             .merge(crate::canonical_urls::platform_router())
             .merge(crate::integrations::platform_router())
             .merge(crate::deployment_state::platform_router())
+            .merge(crate::snapshot_import::platform_router())
             // Streaming export ("data sync") API at /api/v1/data/sync.
             .merge(crate::streaming_export::platform_router())
             .split_for_parts();
@@ -464,9 +476,15 @@ where
         .route("/mutation", post(internal_mutation_post))
         .route("/action", post(internal_action_post))
         .route("/create_service_token", post(create_service_token))
+        .route(
+            "/create_integration_runtime_token",
+            post(create_integration_runtime_token),
+        )
         .route("/get_service_url", post(get_service_url))
+        .route("/sign_jwt", post(sign_jwt))
         .route("/schedule_job", post(schedule_job))
         .route("/vector_search", post(vector_search))
+        .route("/analytics_query", post(analytics_query))
         .route("/cancel_job", post(cancel_developer_job))
         .route("/create_function_handle", post(create_function_handle))
         // file storage endpoints
@@ -559,7 +577,15 @@ where
         )
         .route(
             "/echo",
-            post(|body: axum::body::Body| async move { body })
+            post(|body: axum::body::Body| async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    body,
+                )
+            })
         // Limit requests to 128MiB to help mitigate DDoS attacks.
         .layer(DefaultBodyLimit::max(*MAX_ECHO_BYTES)),
         )

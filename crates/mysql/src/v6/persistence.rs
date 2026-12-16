@@ -25,6 +25,7 @@ use common::{
         lease_lost_error,
     },
     interval::Interval,
+    knobs::MYSQL_MAX_QUERY_BATCH_SIZE,
     persistence::{
         ConflictStrategy,
         DocumentLogEntry,
@@ -1054,6 +1055,10 @@ impl<RT: Runtime> PersistenceReader for Reader<RT> {
         PersistenceVersion::V6
     }
 
+    fn max_index_scan_query_rows(&self) -> Option<usize> {
+        Some(*MYSQL_MAX_QUERY_BATCH_SIZE)
+    }
+
     fn needs_index_retention_deletes(&self) -> bool {
         false
     }
@@ -1064,7 +1069,7 @@ pub(crate) fn prefetch_delete_params(
     deployment_id: PersistenceDeploymentId,
     chunk: &[(Timestamp, InternalDocumentId)],
 ) -> Vec<Value> {
-    let mut params = Vec::with_capacity(1 + chunk.len() * (3 + 7));
+    let mut params = Vec::with_capacity(1 + chunk.len() * (3 + 6));
     params.push(deployment_id.into());
     for (ts, id) in chunk {
         params.extend([
@@ -1081,9 +1086,8 @@ pub(crate) fn prefetch_delete_params(
             table_id.clone(),
             internal_id.clone(),
             Value::Int(i64::from(*ts)),
-            table_id.clone(),
-            internal_id,
             table_id,
+            internal_id,
         ]);
     }
     params
@@ -1151,6 +1155,7 @@ impl<RT: Runtime> Lease<RT> {
     }
 
     /// `op` names the persistence operation on the commit metric.
+    #[fastrace::trace]
     pub(crate) async fn transact<F, T>(&self, op: &'static str, f: F) -> anyhow::Result<T>
     where
         F: for<'a> AsyncFnOnce(&'a mut MySqlTransaction<'_>) -> anyhow::Result<T>,
@@ -1162,6 +1167,7 @@ impl<RT: Runtime> Lease<RT> {
     /// InnoDB session default (REPEATABLE READ). Index retention deletes use
     /// this so their DELETEs take only record locks, sparing concurrent index
     /// writers the next-key/gap locks REPEATABLE READ adds.
+    #[fastrace::trace]
     pub(crate) async fn transact_read_committed<F, T>(
         &self,
         op: &'static str,
@@ -1174,6 +1180,7 @@ impl<RT: Runtime> Lease<RT> {
             .await
     }
 
+    #[fastrace::trace]
     async fn transact_with_isolation<F, T>(
         &self,
         op: &'static str,
@@ -1193,13 +1200,22 @@ impl<RT: Runtime> Lease<RT> {
                 super::LEASE_PRECONDITION,
                 vec![Value::Int(self.lease_ts), self.deployment_id.into()],
             )
+            .in_span(Span::enter_with_local_parent(format!(
+                "{}::lease_precondition",
+                func_path!()
+            )))
             .await?;
         if lease.is_none() {
             self.lease_lost_shutdown.signal(lease_lost_error());
             anyhow::bail!(lease_lost_error());
         }
         timer.finish();
-        let value = f(&mut tx).await?;
+        let value = f(&mut tx)
+            .in_span(Span::enter_with_local_parent(format!(
+                "{}::execute_function",
+                func_path!()
+            )))
+            .await?;
         let timer = metrics::commit_timer(self.pool.cluster_name(), op);
         tx.commit().await?;
         timer.finish();

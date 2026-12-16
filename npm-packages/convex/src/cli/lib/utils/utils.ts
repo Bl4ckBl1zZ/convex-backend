@@ -10,6 +10,7 @@ import { spawn } from "child_process";
 import { InvalidArgumentError } from "commander";
 import fetchRetryFactory, { RequestInitRetryParams } from "fetch-retry";
 import { Context, ErrorType } from "../../../bundler/context.js";
+import { ConvexError } from "../../../values/index.js";
 import {
   failExistingSpinner,
   logError,
@@ -151,11 +152,35 @@ export function permissionDeniedErrorMessage(
   return msg;
 }
 
+/**
+ * The text a function chose to fail with: the data of a `ConvexError` when
+ * it is a string, or its `message` when it is an object with one. Returns
+ * `null` for any other error, which callers print in full.
+ */
+export function convexErrorMessage(err: unknown): string | null {
+  if (!(err instanceof ConvexError)) {
+    return null;
+  }
+  const data: unknown = err.data;
+  if (typeof data === "string") {
+    return data;
+  }
+  if (
+    typeof data === "object" &&
+    data !== null &&
+    "message" in data &&
+    typeof data.message === "string"
+  ) {
+    return data.message;
+  }
+  return null;
+}
+
 export function parsePositiveInteger(value: string) {
   const parsedValue = parseInteger(value);
-  if (parsedValue <= 0) {
+  if (!Number.isSafeInteger(parsedValue) || parsedValue <= 0) {
     // eslint-disable-next-line no-restricted-syntax
-    throw new InvalidArgumentError("Not a positive number.");
+    throw new InvalidArgumentError("Not a positive integer.");
   }
   return parsedValue;
 }
@@ -428,34 +453,23 @@ export async function selectDevDeploymentType(
   ctx: Context,
   {
     chosenConfiguration,
-    newOrExisting,
     teamSlug,
     projectSlug,
     userHasChosenSomethingInteractively,
     // from `--configure --dev-deployment local|cloud`
     devDeploymentFromFlag,
-  }:
-    | {
-        chosenConfiguration: "new" | "existing" | "ask" | null;
-        newOrExisting: "existing";
-        teamSlug: string;
-        projectSlug: string;
-        userHasChosenSomethingInteractively: boolean;
-        devDeploymentFromFlag: "cloud" | "local" | undefined;
-      }
-    | {
-        chosenConfiguration: "new" | "existing" | "ask" | null;
-        newOrExisting: "new";
-        teamSlug: string;
-        // For new projects we don't know the project slug yet.
-        projectSlug: undefined;
-        userHasChosenSomethingInteractively: boolean;
-        devDeploymentFromFlag: "cloud" | "local" | undefined;
-      },
+  }: {
+    chosenConfiguration: "new" | "existing" | "ask" | null;
+    teamSlug: string;
+    // `null` for a project that hasn't been created yet.
+    projectSlug: string | null;
+    userHasChosenSomethingInteractively: boolean;
+    devDeploymentFromFlag: "cloud" | "local" | undefined;
+  },
 ): Promise<{ devDeployment: "cloud" | "local" }> {
   if (devDeploymentFromFlag) return { devDeployment: devDeploymentFromFlag };
 
-  if (newOrExisting === "existing" && chosenConfiguration === null) {
+  if (projectSlug !== null && chosenConfiguration === null) {
     // Don't suggest local dev if developer already has a cloud deployment.
     if (await projectHasExistingCloudDev(ctx, { projectSlug, teamSlug })) {
       // TODO Expand rollout to offer local dev in this case. ENG-8307
@@ -596,13 +610,10 @@ export async function hasProjects(ctx: Context) {
   return !!(await bigBrainAPI({ ctx, method: "GET", path: `has_projects` }));
 }
 
-export async function validateOrSelectProject(
+export async function listProjectsInTeam(
   ctx: Context,
-  projectSlug: string | undefined,
   teamId: number,
-  singleProjectPrompt: string,
-  multiProjectPrompt: string,
-): Promise<string | null> {
+): Promise<Project[]> {
   const projects: Project[] = [];
   const client = typedPlatformClient(ctx);
   let cursor: string | undefined;
@@ -620,6 +631,17 @@ export async function validateOrSelectProject(
       ? (pagination.nextCursor ?? undefined)
       : undefined;
   } while (cursor !== undefined);
+  return projects;
+}
+
+export async function validateOrSelectProject(
+  ctx: Context,
+  projectSlug: string | undefined,
+  teamId: number,
+  singleProjectPrompt: string,
+  multiProjectPrompt: string,
+): Promise<string | null> {
+  const projects = await listProjectsInTeam(ctx, teamId);
   if (projects.length === 0) {
     return await ctx.crash({
       exitCode: 1,
@@ -1417,7 +1439,10 @@ export function deploymentFetch(
       );
     }
   };
-  return (resource: RequestInfo | URL, options: RequestInit | undefined) => {
+  return async (
+    resource: RequestInfo | URL,
+    options: RequestInit | undefined,
+  ) => {
     const url =
       resource instanceof URL
         ? resource.pathname
@@ -1425,7 +1450,15 @@ export function deploymentFetch(
           ? new URL(resource, deploymentUrl)
           : new URL(resource.url, deploymentUrl);
 
-    const headers = new Headers(options?.headers || {});
+    // A `Request`, which is what the typed client passes, carries its own
+    // method, body and headers. Its body is a stream that the first attempt
+    // would consume, so it is buffered here and every retry sends the buffer.
+    const request = resource instanceof Request ? resource : undefined;
+    const method = options?.method ?? request?.method;
+    const body =
+      options?.body ??
+      (request?.body ? await request.arrayBuffer() : undefined);
+    const headers = new Headers(options?.headers ?? request?.headers ?? {});
     if (!headers.has("Authorization")) {
       headers.set("Authorization", `Convex ${adminKey}`);
     }
@@ -1435,18 +1468,20 @@ export function deploymentFetch(
     if (!headers.has("Convex-Client")) {
       headers.set("Convex-Client", `npm-cli-${version}`);
     }
-    const func = throwingFetch(url, {
+    return throwingFetch(url, {
       retryDelay,
       retryOn: deploymentFetchRetryOn(
         onErrorWithAttempt,
-        options?.method,
+        method,
         maxRetries,
         shouldRetry,
       ),
+      ...(request && { signal: request.signal }),
       ...options,
+      ...(method !== undefined && { method }),
+      ...(body !== undefined && { body }),
       headers,
     });
-    return func;
   };
 }
 

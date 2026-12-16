@@ -356,6 +356,17 @@ pub fn log_commit_persisted(elapsed: Duration) {
 }
 
 register_convex_histogram!(
+    DATABASE_COMMIT_PUBLISH_WAIT_SECONDS,
+    "Time per commit from persistence acknowledgment until the committer starts publishing it. \
+     Includes time waiting for earlier commits to publish."
+);
+
+pub fn log_commit_publish_wait(wait: Duration) {
+    let histogram = &*DATABASE_COMMIT_PUBLISH_WAIT_SECONDS;
+    log_distribution(histogram, wait.as_secs_f64());
+}
+
+register_convex_histogram!(
     DATABASE_COMMIT_ID_REUSE_SECONDS,
     "Time to check if IDs have been reused",
     &STATUS_LABEL
@@ -407,6 +418,19 @@ register_convex_histogram!(
 );
 pub fn commit_persistence_write_timer() -> StatusTimer {
     StatusTimer::new(&DATABASE_COMMIT_PERSISTENCE_WRITE_SECONDS)
+}
+
+register_convex_histogram!(
+    DATABASE_COMMIT_WRITE_BATCH_WAIT_SECONDS,
+    "Time per commit from submission to the write batcher until its batch's first persistence \
+     write attempt starts. Includes channel wait, write-slot admission and batching delay; \
+     excludes persistence I/O and retry backoff"
+);
+pub fn log_commit_write_batch_wait(wait: Duration) {
+    log_distribution(
+        &DATABASE_COMMIT_WRITE_BATCH_WAIT_SECONDS,
+        wait.as_secs_f64(),
+    );
 }
 
 register_convex_histogram!(

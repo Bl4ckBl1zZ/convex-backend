@@ -23,16 +23,42 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
 
       - run: scripts/check_prettier_matches_dprint.py
 
-      - name: Get dprint version
+      - name: Set up dprint cache key
+        env:
+          # A plugin's checksum can change without a version bump.
+          DPRINT_CONFIG_HASH:
+            ${{ hashFiles('**/dprint.json', '**/dprint.jsonc',
+            '**/.dprint.json', '**/.dprint.jsonc') }}
         run: |
-          echo DPRINT_VERSION=$(node -p "require('./scripts/package.json').devDependencies['dprint']") >> $GITHUB_ENV
+          version=$(node -p "require('./scripts/package.json').devDependencies['dprint']")
+          echo "DPRINT_VERSION=$version" >> "$GITHUB_ENV"
+          echo "DPRINT_CACHE_PREFIX=dprint-incremental-$RUNNER_OS-$RUNNER_ARCH-$version-$DPRINT_CONFIG_HASH-" >> "$GITHUB_ENV"
 
-      - uses: dprint/check@9cb3a2b17a8e606d37aae341e49df3654933fc23 # v2.3
+      - name: Restore dprint cache
+        id: dprint-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &incremental-cache ~/.cache/dprint/cache/incremental
+          key: ${{ env.DPRINT_CACHE_PREFIX }}${{ github.sha }}
+          restore-keys: ${{ env.DPRINT_CACHE_PREFIX }}
+
+      - uses: dprint/check@371a959e3c77f34a76a03d2c50df2e3f2302d016 # v2.6
+        env:
+          DPRINT_NODE_MODULES_CACHE: "0"
         with:
           dprint-version: ${{ env.DPRINT_VERSION }}
+
+      - name: Save dprint cache
+        if:
+          github.ref == 'refs/heads/main' &&
+          steps.dprint-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *incremental-cache
+          key: ${{ steps.dprint-cache.outputs.cache-primary-key }}

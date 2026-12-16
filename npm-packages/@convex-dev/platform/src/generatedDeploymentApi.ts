@@ -47,6 +47,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/update_environment_variables_dry_run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dry run of an update of environment variables
+         * @description Report what `POST /update_environment_variables` would do with the same
+         *     changes, without applying them.
+         */
+        post: operations["update_environment_variables_dry_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/list_audit_log_events": {
         parameters: {
             query?: never;
@@ -492,6 +513,23 @@ export interface paths {
          *     paused.
          */
         post: operations["unpause_deployment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/imports/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an import job */
+        get: operations["get_import"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1035,7 +1073,7 @@ export interface components {
             /** @description The identity that performed the action. */
             actor: components["schemas"]["AuditLogActor"];
             /** @enum {string} */
-            action: "create_environment_variable" | "update_environment_variable" | "delete_environment_variable" | "create_usage_limit" | "update_usage_limit" | "delete_usage_limit" | "usage_limit_exceeded" | "change_usage_limit_stop_state" | "replace_environment_variable" | "update_canonical_url" | "delete_canonical_url" | "push_config" | "push_config_with_components" | "build_indexes" | "change_deployment_state" | "pause_deployment" | "unpause_deployment" | "change_system_stop_state" | "clear_tables" | "snapshot_import" | "delete_scheduled_jobs_table" | "delete_tables" | "delete_component" | "cancel_all_scheduled_functions" | "cancel_scheduled_function" | "request_export" | "download_export" | "cancel_export" | "set_export_expiration" | "create_integration" | "update_integration" | "delete_integration" | "add_documents" | "delete_documents" | "update_documents" | "create_table" | "delete_files" | "generate_upload_url" | "create_data_sync";
+            action: "create_environment_variable" | "update_environment_variable" | "delete_environment_variable" | "create_usage_limit" | "update_usage_limit" | "delete_usage_limit" | "usage_limit_exceeded" | "change_usage_limit_stop_state" | "replace_environment_variable" | "update_canonical_url" | "delete_canonical_url" | "push_config" | "push_config_with_components" | "build_indexes" | "change_deployment_state" | "pause_deployment" | "unpause_deployment" | "change_system_stop_state" | "clear_tables" | "snapshot_import" | "delete_scheduled_jobs_table" | "delete_tables" | "delete_component" | "cancel_all_scheduled_functions" | "cancel_scheduled_function" | "request_export" | "download_export" | "cancel_export" | "set_export_expiration" | "delete_export" | "set_backup_schedule" | "delete_backup_schedule" | "create_integration" | "update_integration" | "delete_integration" | "add_documents" | "delete_documents" | "update_documents" | "create_table" | "delete_files" | "generate_upload_url" | "create_data_sync" | "unknown";
             /**
              * Format: int64
              * @description Time the event was created, in milliseconds since epoch.
@@ -1066,6 +1104,8 @@ export interface components {
         };
         /** @enum {string} */
         DeploymentType: "dev" | "prod" | "preview" | "custom";
+        /** @description A variable as it is before or after a change. */
+        EnvVarStateResponse: Record<string, never>;
         /**
          * Excluded
          * @description The literal string `"excluded"`, excluding the item entirely.
@@ -1083,6 +1123,56 @@ export interface components {
                 [key: string]: components["schemas"]["MetricUsageResponse"];
             };
             seedStatus: components["schemas"]["SeedStatusResponse"];
+        };
+        ImportError: {
+            message: string;
+        };
+        ImportJob: components["schemas"]["ImportJobState"] & {
+            importId: string;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        ImportJobState: {
+            /** @enum {string} */
+            state: "preparing";
+        } | {
+            plan?: components["schemas"]["ImportPlan"];
+            /** @enum {string} */
+            state: "awaiting_confirmation";
+        } | {
+            progress: components["schemas"]["ImportProgress"];
+            /** @enum {string} */
+            state: "running";
+        } | {
+            result: components["schemas"]["ImportResult"];
+            /** @enum {string} */
+            state: "completed";
+        } | {
+            error: components["schemas"]["ImportError"];
+            /** @enum {string} */
+            state: "failed";
+        };
+        ImportPlan: {
+            tables: components["schemas"]["ImportPlanTable"][];
+        };
+        ImportPlanTable: {
+            /** @description Null for the root app. */
+            componentPath: string | null;
+            tableName: string;
+            /** Format: int64 */
+            existingDocuments: number;
+            /** Format: int64 */
+            documentsToAdd: number;
+            /** Format: int64 */
+            documentsToDelete: number;
+        };
+        ImportProgress: {
+            /** @description Human-readable import progress. */
+            message: string;
+        };
+        ImportResult: {
+            /** Format: int64 */
+            documentsWritten: number;
         };
         /** @enum {string} */
         InclusionDefault: "excluded" | "included";
@@ -1308,8 +1398,31 @@ export interface components {
             name: string;
             value?: string | null;
         };
-        UpdateEnvVarsRequest: {
+        UpdateEnvVarResponse: {
+            name: string;
+            before: null | components["schemas"]["EnvVarStateResponse"];
+            after: null | components["schemas"]["EnvVarStateResponse"];
+            /** @description Whether the variable's value differs from before: true when the update
+             *     created the variable, deleted it or set a different value. A change of
+             *     visibility alone leaves it false. Null when the server doesn't say: a
+             *     dry run never compares a new value with a secret's. */
+            valueChanged: boolean | null;
+        };
+        UpdateEnvVarsDryRunRequest: {
             changes: components["schemas"]["UpdateEnvVarRequest"][];
+        };
+        UpdateEnvVarsRequest: {
+            /** @description The changes to apply, unsets first. A request may set a variable
+             *     only once, but may unset and set the same variable, as in swapping
+             *     two variables' names. */
+            changes: components["schemas"]["UpdateEnvVarRequest"][];
+        };
+        UpdateEnvVarsResponse: {
+            /** @description What the changes did, or would do in a dry run, one entry per variable
+             *     they name: an unset and a set of the same variable are reported
+             *     together, comparing the variable before the first with the variable
+             *     after the last. */
+            changes: components["schemas"]["UpdateEnvVarResponse"][];
         };
         UpdateLogStreamArgs: (components["schemas"]["UpdateDatadogSinkArgs"] & {
             /** @enum {string} */
@@ -1474,9 +1587,17 @@ export type DeploymentAuditLogEventResponse = components['schemas']['DeploymentA
 export type DeploymentId = components['schemas']['DeploymentId'];
 export type DeploymentInfoResponse = components['schemas']['DeploymentInfoResponse'];
 export type DeploymentType = components['schemas']['DeploymentType'];
+export type EnvVarStateResponse = components['schemas']['EnvVarStateResponse'];
 export type ExcludedTag = components['schemas']['ExcludedTag'];
 export type GetCanonicalUrlsResponse = components['schemas']['GetCanonicalUrlsResponse'];
 export type GetCurrentUsageResponse = components['schemas']['GetCurrentUsageResponse'];
+export type ImportError = components['schemas']['ImportError'];
+export type ImportJob = components['schemas']['ImportJob'];
+export type ImportJobState = components['schemas']['ImportJobState'];
+export type ImportPlan = components['schemas']['ImportPlan'];
+export type ImportPlanTable = components['schemas']['ImportPlanTable'];
+export type ImportProgress = components['schemas']['ImportProgress'];
+export type ImportResult = components['schemas']['ImportResult'];
 export type InclusionDefault = components['schemas']['InclusionDefault'];
 export type ListActiveSyncsResponse = components['schemas']['ListActiveSyncsResponse'];
 export type ListDeploymentAuditLogEventsResponse = components['schemas']['ListDeploymentAuditLogEventsResponse'];
@@ -1505,7 +1626,10 @@ export type UpdateAxiomSinkArgs = components['schemas']['UpdateAxiomSinkArgs'];
 export type UpdateCanonicalUrlRequest = components['schemas']['UpdateCanonicalUrlRequest'];
 export type UpdateDatadogSinkArgs = components['schemas']['UpdateDatadogSinkArgs'];
 export type UpdateEnvVarRequest = components['schemas']['UpdateEnvVarRequest'];
+export type UpdateEnvVarResponse = components['schemas']['UpdateEnvVarResponse'];
+export type UpdateEnvVarsDryRunRequest = components['schemas']['UpdateEnvVarsDryRunRequest'];
 export type UpdateEnvVarsRequest = components['schemas']['UpdateEnvVarsRequest'];
+export type UpdateEnvVarsResponse = components['schemas']['UpdateEnvVarsResponse'];
 export type UpdateLogStreamArgs = components['schemas']['UpdateLogStreamArgs'];
 export type UpdatePostHogErrorTrackingSinkArgs = components['schemas']['UpdatePostHogErrorTrackingSinkArgs'];
 export type UpdatePostHogLogsSinkArgs = components['schemas']['UpdatePostHogLogsSinkArgs'];
@@ -1541,7 +1665,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["UpdateEnvVarsResponse"];
+                };
             };
         };
     };
@@ -1560,6 +1686,29 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListEnvVarsResponse"];
+                };
+            };
+        };
+    };
+    update_environment_variables_dry_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateEnvVarsDryRunRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateEnvVarsResponse"];
                 };
             };
         };
@@ -2044,6 +2193,42 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import job ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportJob"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Import job not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

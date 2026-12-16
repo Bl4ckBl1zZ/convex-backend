@@ -75,7 +75,6 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
     }
 
     #[fastrace::trace]
-    #[convex_macro::instrument_future]
     pub async fn get_with_ts(
         &mut self,
         id: DeveloperDocumentId,
@@ -140,7 +139,6 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
 
     /// Creates a new document with given value in the specified table.
     #[fastrace::trace]
-    #[convex_macro::instrument_future]
     pub async fn insert(
         &mut self,
         table: TableName,
@@ -249,7 +247,6 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
     /// Merges the existing document with the given object. Will overwrite any
     /// conflicting fields.
     #[fastrace::trace]
-    #[convex_macro::instrument_future]
     pub async fn patch(
         &mut self,
         id: DeveloperDocumentId,
@@ -270,7 +267,6 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
 
     /// Replace the document with the given value.
     #[fastrace::trace]
-    #[convex_macro::instrument_future]
     pub async fn replace(
         &mut self,
         id: DeveloperDocumentId,
@@ -291,7 +287,6 @@ impl<'a, RT: Runtime> UserFacingModel<'a, RT> {
     /// Delete the document at the given path -- called from user facing APIs
     /// (e.g. syscalls)
     #[fastrace::trace]
-    #[convex_macro::instrument_future]
     pub async fn delete(&mut self, id: DeveloperDocumentId) -> anyhow::Result<DeveloperDocument> {
         if self.tx.is_system(self.namespace, id.table())
             && !(self.tx.identity.is_admin() || self.tx.identity.is_system())
@@ -364,7 +359,6 @@ fn start_index_range<RT: Runtime>(
 /// NOTE: returns a page of results. Callers must call record_read_document +
 /// record_indexed_directly for all documents returned from the index stream.
 #[fastrace::trace]
-#[convex_macro::instrument_future]
 pub async fn index_range_batch<RT: Runtime>(
     tx: &mut Transaction<RT>,
     requests: BTreeMap<BatchKey, IndexRangeRequest>,

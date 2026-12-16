@@ -1,3 +1,4 @@
+import { REPLAY_MASK_CLASS, unmaskInReplays } from "@common/lib/sessionReplay";
 import classNames from "classnames";
 import {
   ExportIntegrationType,
@@ -14,8 +15,8 @@ import {
 import { Button } from "@ui/Button";
 import { Modal } from "@ui/Modal";
 import { ClosePanelButton } from "@ui/ClosePanelButton";
-import { Tooltip } from "@ui/Tooltip";
-import Link from "next/link";
+import { ProBadge } from "@common/elements/ProBadge";
+import { DeploymentInfoContext } from "@common/lib/deploymentContext";
 import {
   IntegrationUnavailableReason,
   LogIntegration,
@@ -29,7 +30,7 @@ import {
   ANALYTICS_EXPORT_DESCRIPTION,
   AUTHENTICATION_DESCRIPTION,
 } from "@common/lib/integrationHelpers";
-import { useState, useCallback } from "react";
+import { useState, useCallback, useContext } from "react";
 import { FivetranSyncStatus } from "./FivetranSyncProgress";
 import { IntegrationTitle } from "./IntegrationTitle";
 import { IntegrationOverflowMenu } from "./IntegrationOverflowMenu";
@@ -56,7 +57,6 @@ export type PanelCardProps = {
     | { kind: ExportIntegrationType }
     | { kind: ImportIntegrationType };
   unavailableReason: IntegrationUnavailableReason | null;
-  teamSlug?: string;
   onAddedIntegration?: (kind: string) => void;
   /** When true, disable the configure/delete/+ actions and surface
    *  `writeDisabledTip` on them. The card itself is still rendered so
@@ -67,29 +67,10 @@ export type PanelCardProps = {
   configureDisabledTip?: React.ReactNode;
 };
 
-function ProBadge({ teamSlug }: { teamSlug?: string }) {
-  const badge = (
-    <span className="cursor-pointer rounded-sm bg-util-accent px-1.5 py-0.5 text-xs font-semibold tracking-wider text-white uppercase">
-      Pro
-    </span>
-  );
-
-  if (!teamSlug) {
-    return <Tooltip tip="Only available on the Pro plan">{badge}</Tooltip>;
-  }
-
-  return (
-    <Tooltip tip="Only available on the Pro plan">
-      <Link href={`/${teamSlug}/settings/billing`}>{badge}</Link>
-    </Tooltip>
-  );
-}
-
 export function PanelCard({
   className,
   integration,
   unavailableReason,
-  teamSlug,
   onAddedIntegration,
   writeDisabled = false,
   writeDisabledTip,
@@ -103,6 +84,7 @@ export function PanelCard({
     className,
   );
   const { logo } = integrationToLogo(integration.kind);
+  const { teamsURI } = useContext(DeploymentInfoContext);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
 
@@ -142,7 +124,7 @@ export function PanelCard({
             {/* The listing endpoint 403s without the entitlement, so a team
                 that can't have a sync never asks for one. */}
             {unavailableReason === "MissingEntitlement" ? (
-              <ProBadge teamSlug={teamSlug} />
+              <ProBadge href={`${teamsURI}/settings/billing`} />
             ) : (
               <FivetranSyncStatus
                 setupHref={exportSetupLink(integration.kind)}
@@ -193,7 +175,12 @@ export function PanelCard({
               }
             />
             {integration.kind === "s3Export" && integration.existing && (
-              <p className="truncate font-mono text-xs text-content-secondary">
+              <p
+                className={classNames(
+                  "truncate font-mono text-xs text-content-secondary",
+                  REPLAY_MASK_CLASS,
+                )}
+              >
                 s3://{integration.existing.config.bucket}/
                 {integration.existing.config.prefix ?? ""} ·{" "}
                 {integration.existing.config.region}
@@ -207,7 +194,7 @@ export function PanelCard({
               <IntegrationStatus integration={integration} />
             )}
             {unavailableReason === "MissingEntitlement" ? (
-              <ProBadge teamSlug={teamSlug} />
+              <ProBadge href={`${teamsURI}/settings/billing`} />
             ) : (
               <IntegrationOverflowMenu
                 integration={integration}
@@ -316,7 +303,7 @@ function renderForm(
     case "sentry":
       return (
         <Modal onClose={closeModal} title="Configure Sentry">
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-4" {...unmaskInReplays}>
             <div className="max-w-prose text-xs text-pretty text-content-secondary">
               Configure your Convex deployment to route function execution
               exceptions to Sentry for visibility.
@@ -348,7 +335,7 @@ function renderForm(
     case "postHogErrorTracking":
       return (
         <Modal onClose={closeModal} title="Configure PostHog Error Tracking">
-          <div className="flex flex-col gap-4">
+          <div className="flex flex-col gap-4" {...unmaskInReplays}>
             <div className="max-w-prose text-xs text-pretty text-content-secondary">
               Configure your Convex deployment to route function execution
               exceptions to PostHog Error Tracking for visibility and analysis.
@@ -434,7 +421,7 @@ function LogIntegrationSidePanel({
               leaveFrom="translate-x-0"
               leaveTo="translate-x-full"
             >
-              <DialogPanel className="w-screen max-w-2xl">
+              <DialogPanel className="w-screen max-w-2xl" {...unmaskInReplays}>
                 <div className="flex h-full flex-col bg-background-secondary shadow-xl dark:border">
                   <div className="flex items-start justify-between px-6 pt-6 pb-4">
                     <div>

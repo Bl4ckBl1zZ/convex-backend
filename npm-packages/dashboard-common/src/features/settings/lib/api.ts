@@ -21,6 +21,8 @@ export function useUpdateEnvVars(): (
   changes: {
     name: string;
     value: string | null;
+    // Omitted: an existing variable keeps its setting.
+    secret?: boolean;
   }[],
 ) => Promise<void> {
   const deploymentUrl = useDeploymentUrl();
@@ -29,7 +31,7 @@ export function useUpdateEnvVars(): (
   return async (changes) => {
     const body = JSON.stringify({ changes });
     const res = await fetch(
-      `${deploymentUrl}/api/update_environment_variables`,
+      `${deploymentUrl}/api/v1/update_environment_variables`,
       {
         method: "POST",
         headers: {

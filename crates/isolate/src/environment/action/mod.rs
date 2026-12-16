@@ -352,6 +352,7 @@ impl<RT: Runtime> ActionEnvironment<RT> {
             file_storage,
             module_loader,
             deployment,
+            udf_runtime: _,
         }: EnvironmentData<RT>,
         identity: Identity,
         transaction: Transaction<RT>,
@@ -530,7 +531,6 @@ impl<RT: Runtime, S: ActionInnerProvider<RT>> ActionEnvironment<RT, S> {
     }
 
     #[fastrace::trace]
-    #[convex_macro::instrument_future]
     async fn run_http_action_inner(
         isolate: &mut RequestScope<'_, '_, '_, RT, Self>,
         timeout: &mut Timeout<RT>,

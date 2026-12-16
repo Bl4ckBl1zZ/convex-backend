@@ -4,7 +4,11 @@ import type {
   MetricPriceAmount as PriceAmount,
 } from "generatedApi";
 import type { UnitPrice } from "@common/lib/deploymentContext";
-import type { UsageSummaryRow } from "hooks/usageMetrics";
+import type {
+  DailyPerTagMetrics,
+  DailyUsageSummaryRow,
+  UsageSummaryRow,
+} from "hooks/usageMetrics";
 
 export type PricedUsageState =
   | { status: "loading" }
@@ -266,7 +270,10 @@ function rateShares(
         ? Math.min((own.usage.get(rate) ?? 0) / teamQuantity, 1)
         : 0;
     },
-    missingDimensions: own.missingDimensions,
+    missingDimensions: new Set([
+      ...own.missingDimensions,
+      ...team.missingDimensions,
+    ]),
   };
 }
 
@@ -281,6 +288,24 @@ export function isGaugeMetric(sectionMetric: string): boolean {
   );
 }
 
+// The spend the included allowance covered, from the units the ledger
+// recorded against each rate.
+function rateLedgerCoveredSpend(amount: PriceAmount): number | undefined {
+  if (amount.consumedUnits === undefined || amount.consumedUnits === null) {
+    return 0;
+  }
+  if (
+    discountedRate(amount) === undefined ||
+    !Number.isFinite(amount.consumedUnits) ||
+    amount.consumedUnits < 0
+  ) {
+    return undefined;
+  }
+  // consumedUnits is already post-discount application, so multiply by the
+  // undiscounted rate here.
+  return amount.consumedUnits * Number(amount.amount);
+}
+
 // With `share`, each rate's spend and included amount are scaled by it.
 function metricSpend(
   summary: UsageSummaryRow[],
@@ -293,24 +318,13 @@ function metricSpend(
   let estimatedUnits = 0;
   let coveredSpend = 0;
 
-  const rates = estimateMonthly ? [] : priceAmounts(price);
-  for (const amount of rates) {
-    if (amount.consumedUnits === undefined || amount.consumedUnits === null) {
-      continue;
-    }
-    const rate = discountedRate(amount);
-
-    if (
-      rate === undefined ||
-      !Number.isFinite(amount.consumedUnits) ||
-      amount.consumedUnits < 0
-    ) {
-      return undefined;
-    }
-    // consumedUnits is already post-discount application, so multiply by the
-    // undiscounted rate here.
-    coveredSpend +=
-      amount.consumedUnits * Number(amount.amount) * share(amount);
+  if (
+    !estimateMonthly &&
+    priceAmounts(price).some(
+      (amount) => rateLedgerCoveredSpend(amount) === undefined,
+    )
+  ) {
+    return undefined;
   }
   const byRate = usageByRate(summary, metric, price);
   if (byRate === undefined) return undefined;
@@ -319,7 +333,16 @@ function metricSpend(
     const rate = discountedRate(amount);
     if (rate === undefined) return undefined;
     const roundedQuantity = Math.ceil(quantity);
-    gross += roundedQuantity * rate * share(amount);
+    const rateGross = roundedQuantity * rate * share(amount);
+    gross += rateGross;
+    if (!estimateMonthly) {
+      // The ledger can record more included usage than was used at a rate,
+      // and the surplus doesn't cover other rates' usage.
+      coveredSpend += Math.min(
+        rateLedgerCoveredSpend(amount)! * share(amount),
+        rateGross,
+      );
+    }
     // The allowance applies to the team's total, so units aren't scaled.
     estimatedUnits += roundedQuantity;
   }
@@ -368,21 +391,8 @@ function metricSpendShare(
   return {
     amount: teamSpend.amount,
     includedAmount: teamSpend.includedAmount,
-    missingDimensions: mergeMissingDimensions(
-      { missingDimensions: [...shares.missingDimensions] },
-      teamSpend,
-    ),
+    missingDimensions: [...shares.missingDimensions].sort(),
   };
-}
-
-// Usage the team can't price makes the team's spend, and so the share,
-// incomplete even when the filtered usage has none of it.
-function mergeMissingDimensions(
-  ...spends: Pick<UsageSpend, "missingDimensions">[]
-): string[] {
-  return [
-    ...new Set(spends.flatMap(({ missingDimensions }) => missingDimensions)),
-  ].sort();
 }
 
 // Whether any metric in the periods draws on an included allowance. Without
@@ -459,6 +469,8 @@ export type PricedUsageSummary = {
   // Team-wide usage for the period, present when `summary` is filtered and
   // the team has included usage to share out.
   teamSummary?: UsageSummaryRow[];
+  // The by-day rows `summary` totals, present when usage was read by day.
+  days?: DailyUsageSummaryRow[];
 };
 
 export function getMultiPeriodUsageSpend(
@@ -486,6 +498,124 @@ export function getMultiPeriodUsageSpend(
         missingDimensions: [...missingDimensions].sort(),
       }
     : undefined;
+}
+
+export type DailySpend = {
+  days: DailyPerTagMetrics[];
+  // Sections whose spend the prices can't value.
+  unavailable: string[];
+};
+
+type DailySpendPeriod = Omit<PricedUsageSummary, "summary" | "days"> & {
+  days: DailyUsageSummaryRow[];
+};
+
+export function getDailySpend(
+  periods: DailySpendPeriod[],
+  sectionMetrics: string[],
+): DailySpend {
+  const spendByDay = new Map<string, DailyPerTagMetrics>();
+  const unavailable: string[] = [];
+  for (const sectionMetric of sectionMetrics) {
+    if (!Object.hasOwn(sections, sectionMetric)) {
+      throw new Error(`${sectionMetric} isn't priced by usage`);
+    }
+    if (isGaugeMetric(sectionMetric)) {
+      throw new Error(`${sectionMetric} bills monthly and has no daily spend`);
+    }
+    if (
+      !isPriced(
+        periods.map(({ period }) => period),
+        sectionMetric,
+      )
+    ) {
+      unavailable.push(sectionMetric);
+      continue;
+    }
+    const section = sections[sectionMetric];
+    const metrics = Array.isArray(section) ? section : [section];
+    const spend = usageDailySpend(periods, metrics);
+    if (spend === undefined) {
+      unavailable.push(sectionMetric);
+      continue;
+    }
+    for (const [ds, value] of spend) {
+      const day = spendByDay.get(ds) ?? { ds, metrics: [] };
+      day.metrics.push({ tag: sectionMetric, value });
+      spendByDay.set(ds, day);
+    }
+  }
+  return {
+    days: [...spendByDay.values()].sort((a, b) => a.ds.localeCompare(b.ds)),
+    unavailable,
+  };
+}
+
+function rowsByDay(
+  rows: DailyUsageSummaryRow[],
+): Map<string, DailyUsageSummaryRow[]> {
+  const byDay = new Map<string, DailyUsageSummaryRow[]>();
+  for (const row of rows) {
+    byDay.set(row.ds, [...(byDay.get(row.ds) ?? []), row]);
+  }
+  return byDay;
+}
+
+function usageDailySpend(
+  periods: DailySpendPeriod[],
+  metrics: Metric[],
+): Map<string, number> | undefined {
+  const spend = new Map<string, number>();
+  for (const { period, days, teamSummary } of periods) {
+    for (const metric of metrics) {
+      const price = period.metrics[metric.name];
+      const periodUsage = usageByRate(days, metric, price);
+      const billedUsage = usageByRate(teamSummary ?? days, metric, price);
+      const shares = rateShares(days, teamSummary ?? days, metric, price);
+      if (
+        periodUsage === undefined ||
+        billedUsage === undefined ||
+        shares === undefined ||
+        shares.missingDimensions.size > 0
+      ) {
+        return undefined;
+      }
+      const grossByRate = new Map<PriceAmount, Map<string, number>>();
+      for (const [ds, rows] of rowsByDay(days)) {
+        const dayUsage = usageByRate(rows, metric, price);
+        if (dayUsage === undefined) return undefined;
+        for (const [amount, quantity] of dayUsage.usage) {
+          const rate = discountedRate(amount);
+          if (rate === undefined) return undefined;
+          const periodGross =
+            Math.ceil(billedUsage.usage.get(amount) ?? 0) *
+            rate *
+            shares.share(amount);
+          const gross = grossByRate.get(amount) ?? new Map<string, number>();
+          gross.set(
+            ds,
+            (gross.get(ds) ?? 0) +
+              (periodGross * quantity) / periodUsage.usage.get(amount)!,
+          );
+          grossByRate.set(amount, gross);
+        }
+      }
+      // Each rate's included spend covers that rate's earliest days in the
+      // period.
+      for (const [amount, gross] of grossByRate) {
+        const ledgerSpend = rateLedgerCoveredSpend(amount);
+        if (ledgerSpend === undefined) return undefined;
+        let covered = ledgerSpend * shares.share(amount);
+        for (const ds of [...gross.keys()].sort()) {
+          const dayGross = gross.get(ds)!;
+          const dayCovered = Math.min(dayGross, covered);
+          covered -= dayCovered;
+          spend.set(ds, (spend.get(ds) ?? 0) + dayGross - dayCovered);
+        }
+      }
+    }
+  }
+  return spend;
 }
 
 export function formatSpend(value: number): string {

@@ -1,4 +1,3 @@
-import { throwNotImplementedMethodError } from "./helpers.js";
 import { performOp } from "udf-syscall-ffi";
 import inspect from "object-inspect";
 
@@ -8,6 +7,9 @@ import inspect from "object-inspect";
 type Update =
   | {
       hash: string;
+    }
+  | {
+      host: string;
     }
   | {
       hostname: string;
@@ -40,7 +42,7 @@ type Update =
 // WebIDL's USVString conversion: a template literal rather than `String()` so
 // that a Symbol throws a `TypeError`, and lone surrogates become U+FFFD, which
 // the URL ops' UTF-8 arguments could not carry anyway.
-const toUSVString = (value: unknown) => `${value}`.toWellFormed();
+export const toUSVString = (value: unknown) => `${value}`.toWellFormed();
 
 // Private symbols for URL to poke at the internals of URLSearchParams
 const _searchParamPairs = Symbol("_searchParamPairs");
@@ -350,8 +352,10 @@ class URL {
     return this.#urlInfo.host;
   }
 
-  set host(_host: string) {
-    throwNotImplementedMethodError("set host", "URL");
+  set host(host: string) {
+    this.#updateUrl({
+      host: toUSVString(host),
+    });
   }
 
   get hostname() {

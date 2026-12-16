@@ -1,7 +1,7 @@
 {
   "name": "convex",
   "description": "Client for the Convex Cloud",
-  "version": "1.51.1",
+  "version": "1.51.2",
   "author": "Convex, Inc. <no-reply@convex.dev>",
   "homepage": "https://convex.dev",
   "repository": {
@@ -278,7 +278,7 @@
     "@babel/types": "^7.27.1",
     "@clerk/react": "^6.4.3",
     "@commander-js/extra-typings": "^14.0.0",
-    "@convex-dev/platform": "0.1.11",
+    "@convex-dev/platform": "0.1.13",
     "@eslint/compat": "~2.0.0",
     "@eslint/eslintrc": "^3",
     "@eslint/js": "~9.39.0",
@@ -300,7 +300,7 @@
     "@types/serve-handler": "~6.1.4",
     "@types/ws": "^8.5.13",
     "@vercel/detect-agent": "^1.2.5",
-    "@vitest/eslint-plugin": "~1.6.0",
+    "@vitest/eslint-plugin": "1.6.6",
     "adm-zip": "^0.6.1",
     "bufferutil": "^4.0.7",
     "chalk": "5",

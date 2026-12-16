@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             --no-install-recommends g++-12 gcc-12 libclang-dev libsnappy-dev \
-            libsodium-dev libssl-dev pkg-config
+            libssl-dev pkg-config
           echo "CC=gcc-12" >> "$GITHUB_ENV"
           echo "CXX=g++-12" >> "$GITHUB_ENV"
 
@@ -58,7 +58,7 @@ jobs:
         run: cargo update -w --locked
 
       - name: Install mise tools
-        uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
         with:
           cache: true
           cache_save:
@@ -77,7 +77,7 @@ jobs:
 
       - name: Restore pnpm store
         id: pnpm-cache
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key:
@@ -106,7 +106,7 @@ jobs:
         if:
           github.event_name == 'push' && github.ref == 'refs/heads/main' &&
           steps.pnpm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.pnpm-store.outputs.path }}
           key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
