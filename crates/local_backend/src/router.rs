@@ -33,6 +33,7 @@ use common::{
     },
 };
 use http::{
+    header,
     Method,
     StatusCode,
 };
@@ -90,14 +91,17 @@ use crate::{
     },
     http_actions::http_action_handler,
     logs::{
+        recent_errors,
         stream_function_logs,
         stream_udf_execution,
     },
     node_action_callbacks::{
         action_callbacks_middleware,
+        analytics_query,
         audit_log,
         cancel_developer_job,
         create_function_handle,
+        create_integration_runtime_token,
         create_service_token,
         get_service_url,
         internal_action_post,
@@ -360,6 +364,7 @@ pub fn router(st: LocalAppState) -> Router {
         .route("/schema_state/{schema_id}", get(schema_state))
         .route("/stream_udf_execution", get(stream_udf_execution))
         .route("/stream_function_logs", get(stream_function_logs))
+        .route("/recent_errors", get(recent_errors))
         .merge(import_routes())
         .layer(cli_cors());
 
@@ -471,10 +476,15 @@ where
         .route("/mutation", post(internal_mutation_post))
         .route("/action", post(internal_action_post))
         .route("/create_service_token", post(create_service_token))
+        .route(
+            "/create_integration_runtime_token",
+            post(create_integration_runtime_token),
+        )
         .route("/get_service_url", post(get_service_url))
         .route("/sign_jwt", post(sign_jwt))
         .route("/schedule_job", post(schedule_job))
         .route("/vector_search", post(vector_search))
+        .route("/analytics_query", post(analytics_query))
         .route("/cancel_job", post(cancel_developer_job))
         .route("/create_function_handle", post(create_function_handle))
         // file storage endpoints
@@ -567,7 +577,15 @@ where
         )
         .route(
             "/echo",
-            post(|body: axum::body::Body| async move { body })
+            post(|body: axum::body::Body| async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    body,
+                )
+            })
         // Limit requests to 128MiB to help mitigate DDoS attacks.
         .layer(DefaultBodyLimit::max(*MAX_ECHO_BYTES)),
         )

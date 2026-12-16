@@ -23,8 +23,8 @@ import useSWR, {
 } from "swr";
 import { useAccessToken } from "hooks/useServerSideData";
 import { useRouter } from "next/router";
-import { useCallback, useEffect } from "react";
-import { createGlobalState, usePrevious } from "react-use";
+import { useCallback } from "react";
+import { createGlobalState } from "react-use";
 import { captureException } from "@sentry/nextjs";
 import { getGoogleAnalyticsClientId, reportHttpError } from "../hooks/fetching";
 import { forceCheckIsOnline } from "./onlineStatus";
@@ -232,8 +232,7 @@ function handleQueryError(res: any, path: string) {
       new Error(`Server responded with ${res.error.code} ${res.error.message}`),
       {
         fingerprint:
-          res.error.code === "AccessTokenInvalid" ||
-          res.error.code === "InvalidIdentity"
+          res.error.code === "AccessTokenInvalid"
             ? [res.error.code]
             : [path, res.error.code as string],
       },
@@ -284,22 +283,9 @@ export function useBBQuery<QueryPath extends Path<"get">>({
   // If any path params are falsey, pause! Paused queries return undefined.
   const paused =
     !accessToken || (pathParams && Object.values(pathParams).some((p) => !p));
-  const previousPaused = usePrevious(paused);
-  const mutate = useMutate();
 
-  useEffect(() => {
-    if (previousPaused && !paused) {
-      void mutate(
-        // @ts-expect-error TODO: Figure out how to type this.
-        [path, { params: { path: pathParams, query: queryParams } }],
-        undefined,
-      );
-    }
-  }, [paused, mutate, path, pathParams, queryParams, previousPaused]);
-
-  const res = useQuery(path, requestOptions, {
+  const res = useQuery(path, paused ? null : requestOptions, {
     keepPreviousData: true,
-    isPaused: () => paused,
     onError: onSSORequiredError,
     ...swrOptions,
     // Inject headers at fetch time via middleware, not in cache key
@@ -502,22 +488,9 @@ export function useManagementApiQuery<QueryPath extends ManagementPath<"get">>({
   // If any path params are falsey, pause! Paused queries return undefined.
   const paused =
     !accessToken || (pathParams && Object.values(pathParams).some((p) => !p));
-  const previousPaused = usePrevious(paused);
-  const mutate = useMutateManagementApi();
 
-  useEffect(() => {
-    if (previousPaused && !paused) {
-      void mutate(
-        // @ts-expect-error TODO: Figure out how to type this.
-        [path, { params: { path: pathParams, query: queryParams } }],
-        undefined,
-      );
-    }
-  }, [paused, mutate, path, pathParams, queryParams, previousPaused]);
-
-  const res = useManagementQuery(path, requestOptions, {
+  const res = useManagementQuery(path, paused ? null : requestOptions, {
     keepPreviousData: true,
-    isPaused: () => paused,
     onError: onSSORequiredError,
     ...swrOptions,
     // Inject headers at fetch time via middleware, not in cache key

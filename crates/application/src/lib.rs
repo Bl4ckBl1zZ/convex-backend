@@ -12,6 +12,7 @@ use std::{
         BTreeSet,
         HashSet,
     },
+    iter,
     ops::Bound,
     sync::Arc,
     time::{
@@ -436,6 +437,7 @@ use crate::{
 
 pub mod ai_gateway_jwt;
 pub mod airbyte_import;
+mod analytics;
 pub mod api;
 pub mod app_metric_seed;
 pub mod application_function_runner;
@@ -987,6 +989,7 @@ impl<RT: Runtime> Application<RT> {
             ai_gateway_jwt_minter,
             integration_runtime_jwt_minter,
             deployment.clone(),
+            export_provider.clone(),
         ));
         function_runner.set_action_callbacks(runner.clone());
 
@@ -1035,7 +1038,7 @@ impl<RT: Runtime> Application<RT> {
             database.clone(),
             application_storage.exports_storage.clone(),
             application_storage.files_storage.clone(),
-            export_provider,
+            export_provider.clone(),
             usage_counter.clone(),
             deployment_name.clone(),
             usage_gauges_tracking_worker.clone(),
@@ -1949,13 +1952,10 @@ impl<RT: Runtime> Application<RT> {
         id: Either<DeveloperDocumentId, Timestamp>,
     ) -> anyhow::Result<(StorageGetStream, String)> {
         let mut tx = self.begin(identity).await?;
+        let mut exports = ExportsModel::new(&mut tx);
         let export = match id {
-            Either::Left(id) => ExportsModel::new(&mut tx).get(id).await?,
-            Either::Right(ts) => {
-                ExportsModel::new(&mut tx)
-                    .completed_export_at_ts(ts)
-                    .await?
-            },
+            Either::Left(id) => exports.get(id).await?,
+            Either::Right(ts) => exports.completed_export_at_ts(ts).await?,
         }
         .context(ErrorMetadata::not_found(
             "ExportNotFound",
@@ -1969,8 +1969,18 @@ impl<RT: Runtime> Application<RT> {
             Export::Completed {
                 zip_object_key,
                 start_ts,
+                expiration_ts,
                 ..
-            } => (zip_object_key, start_ts),
+            } => {
+                anyhow::ensure!(
+                    !exports.is_expired(expiration_ts),
+                    ErrorMetadata::bad_request(
+                        "ExportExpired",
+                        "This export has expired and can no longer be downloaded.",
+                    )
+                );
+                (zip_object_key, start_ts)
+            },
             Export::Failed { .. }
             | Export::Canceled { .. }
             | Export::InProgress { .. }
@@ -2798,19 +2808,29 @@ impl<RT: Runtime> Application<RT> {
         let ((external_deps, app_pkgs), component_pkgs) =
             tokio::try_join!(root_future, component_pkg_future)?;
 
-        let mut total_size = PackageSize::default();
+        let mut isolate_size = PackageSize::default();
+        let mut node_size = PackageSize::default();
         if let Some((_, ref pkg)) = external_deps {
-            total_size += pkg.package_size;
+            // The Node.js limit covers the external deps because the Lambda deployment
+            // package bundles them with the Node.js modules.
+            node_size += pkg.package_size;
         }
-        for pkg in app_pkgs.iter() {
-            total_size += pkg.package_size;
-        }
-        for (_, pkgs) in &component_pkgs {
-            for pkg in pkgs.iter() {
-                total_size += pkg.package_size;
+        for pkgs in iter::once(&app_pkgs).chain(component_pkgs.iter().map(|(_, pkgs)| pkgs)) {
+            match pkgs {
+                PushSourcePackages::Combined(pkg) => {
+                    isolate_size += pkg.package_size;
+                    node_size += pkg.package_size;
+                },
+                PushSourcePackages::Split { isolate, node } => {
+                    isolate_size += isolate.package_size;
+                    if let Some(node) = node {
+                        node_size += node.package_size;
+                    }
+                },
             }
         }
-        total_size.verify_size()?;
+        isolate_size.verify_size(SourcePackageEnvironment::Isolate)?;
+        node_size.verify_size(SourcePackageEnvironment::Node)?;
 
         let mut component_definition_packages = BTreeMap::new();
         component_definition_packages.insert(ComponentDefinitionPath::root(), app_pkgs);

@@ -46,15 +46,6 @@ import { z } from "zod";
 import { UIProvider } from "@ui/UIContext";
 import Link from "next/link";
 
-// Monaco only runs in the browser, and pulling it into the server bundle makes
-// it fail to evaluate there.
-if (
-  typeof window !== "undefined" &&
-  process.env.NEXT_PUBLIC_LOAD_MONACO_INTERNALLY === "true"
-) {
-  import("../lib/monacoInternalLoader").then((a) => a).catch(console.error);
-}
-
 // Context for self-hosted dashboard sidebar settings
 const SelfHostedSettingsContext = createContext<{
   visiblePages?: string[];
@@ -642,6 +633,11 @@ function useEmbeddedDashboardCredentials(
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      // Credentials may only come from the page embedding the dashboard in an
+      // iframe, not from a page that opened it with `window.open`.
+      if (window.parent === window || event.source !== window.parent) {
+        return;
+      }
       const credentialsSchema = z.object({
         type: z.literal("dashboard-credentials"),
         adminKey: z.string(),

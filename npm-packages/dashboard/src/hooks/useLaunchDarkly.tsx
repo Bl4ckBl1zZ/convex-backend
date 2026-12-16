@@ -25,13 +25,13 @@ export const flagDefaults: {
   deploymentRecovery: boolean;
   selfServiceTaxId: boolean;
   agentsPage: boolean;
-  codemirrorEditors: boolean;
   fastClearTable: boolean;
   usageFunctionBreakdownInMetrics: boolean;
   usageHideFunctionBreakdown: boolean;
   usageDailySpendChart: boolean;
   usageCsvExport: boolean;
   enableIntegrationLinks: { enabled_integrations: string[] };
+  validateCustomDomains: boolean;
 } = {
   allowDefaultEnvRollout: false,
   commandPaletteDeleteProjects: false,
@@ -56,13 +56,13 @@ export const flagDefaults: {
   deploymentRecovery: false,
   selfServiceTaxId: false,
   agentsPage: false,
-  codemirrorEditors: false,
   fastClearTable: false,
   usageFunctionBreakdownInMetrics: false,
   usageHideFunctionBreakdown: false,
   usageDailySpendChart: false,
   usageCsvExport: false,
   enableIntegrationLinks: { enabled_integrations: [] },
+  validateCustomDomains: false,
 };
 
 export const flagDefaultsKebabCase = Object.entries(flagDefaults).reduce(

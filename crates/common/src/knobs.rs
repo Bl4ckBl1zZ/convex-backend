@@ -17,6 +17,7 @@ use std::{
         max,
         min,
     },
+    collections::BTreeSet,
     num::{
         NonZeroU32,
         NonZeroUsize,
@@ -81,6 +82,10 @@ pub static COMPONENT_GET_USER_IDENTITY_LOG_SAMPLE_RATIO: LazyLock<f64> =
 /// How many UDF execution logs to keep in memory.
 pub static MAX_UDF_EXECUTION: LazyLock<usize> =
     LazyLock::new(|| env_config("MAX_UDF_EXECUTION", 1000));
+
+/// How many failed UDF executions with distinct stack traces to keep in memory.
+pub static MAX_RECENT_ERRORS: LazyLock<usize> =
+    LazyLock::new(|| env_config("MAX_RECENT_ERRORS", 100));
 
 /// What is the metrics aggregation window for UDF metrics?
 pub static UDF_METRICS_BUCKET_WIDTH: LazyLock<Duration> =
@@ -1990,7 +1995,7 @@ pub static MAX_PUSH_BYTES: LazyLock<usize> =
 
 /// The limit on the size of push-time messages to and from funrun (analyze and
 /// schema, auth config, and component definition evaluation).
-/// This needs to be large enough to cover all of `MAX_UNZIPPED_PACKAGES_SIZE`,
+/// This needs to be large enough to cover all of `MAX_ISOLATE_PACKAGE_SIZE`,
 /// plus some buffer for environment variables, module paths, and protobuf
 /// framing.
 pub static MAX_FUNRUN_PUSH_MESSAGE_SIZE: LazyLock<usize> =
@@ -2362,7 +2367,7 @@ pub static GRPC_KEEPALIVE_INTERVAL: LazyLock<Duration> =
 pub static GRPC_KEEPALIVE_TIMEOUT: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_secs(env_config("GRPC_KEEPALIVE_TIMEOUT_SECONDS", 15)));
 
-/// Longest lifetime `ctx.auth.signJwt` may give a token.
+/// Longest lifetime `signJwt` may give a token.
 pub static DEPLOYMENT_JWT_MAX_LIFETIME: LazyLock<Duration> = LazyLock::new(|| {
     Duration::from_secs(env_config("DEPLOYMENT_JWT_MAX_LIFETIME_SECONDS", 60 * 60))
 });
@@ -2390,6 +2395,30 @@ pub static MAX_LOG_LINES_DATABASE_UDFS: LazyLock<usize> =
 /// from its checkpoint on the restart after this is unset.
 pub static DISABLE_S3_EXPORT: LazyLock<bool> =
     LazyLock::new(|| env_config("DISABLE_S3_EXPORT", false));
+
+/// Prototype: analytics runs only for S3 exports that write to one of these
+/// AWS accounts (comma-separated IDs). The default is Convex's own accounts;
+/// empty turns analytics off.
+pub static ANALYTICS_EXPORT_AWS_ACCOUNTS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    let accounts = env_config(
+        "ANALYTICS_EXPORT_AWS_ACCOUNTS",
+        "625132402745,715951115348,608645726753,685401541621".to_owned(),
+    );
+    let accounts = accounts.split(',').map(|account| account.trim().to_owned());
+    accounts.filter(|account| !account.is_empty()).collect()
+});
+
+/// Prototype: S3 exports to [`ANALYTICS_EXPORT_AWS_ACCOUNTS`] also keep a
+/// current-state table beside each change log, with one row per live document
+/// and no tombstones. Porter folds each log into it once the initial snapshot
+/// is done.
+pub static S3_EXPORT_FOLD_CURRENT: LazyLock<bool> =
+    LazyLock::new(|| env_config("S3_EXPORT_FOLD_CURRENT", false));
+
+/// How long Porter waits between folds of one S3 export table. Readers that
+/// need fresher data merge the change log's rows after the last fold.
+pub static S3_EXPORT_FOLD_INTERVAL: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_FOLD_INTERVAL_SECS", 300)));
 
 /// Number of parallel Glue table writes in one S3 export page.
 pub static S3_EXPORT_GLUE_CONCURRENCY: LazyLock<usize> =

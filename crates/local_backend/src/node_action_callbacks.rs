@@ -150,7 +150,7 @@ pub struct SignJwtResponse {
     pub token: String,
 }
 
-/// Takes the `ctx.auth.signJwt` arguments (`claims`, `expiresInSeconds`).
+/// Takes the `signJwt` arguments (`claims`, `expiresInSeconds`).
 pub async fn sign_jwt(
     MtState(st): MtState<LocalAppState>,
     ExtractActionIdentity {
@@ -164,6 +164,26 @@ pub async fn sign_jwt(
         .sign_deployment_jwt(identity, component_id, args)
         .await?;
     Ok(Json(SignJwtResponse { token }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateIntegrationRuntimeTokenRequest {
+    pub integration: String,
+}
+
+pub async fn create_integration_runtime_token(
+    MtState(st): MtState<LocalAppState>,
+    ExtractActionIdentity { identity, .. }: ExtractActionIdentity,
+    Json(CreateIntegrationRuntimeTokenRequest { integration }): Json<
+        CreateIntegrationRuntimeTokenRequest,
+    >,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    let token = st
+        .application
+        .mint_integration_runtime_jwt(&identity, &integration)
+        .await?;
+    Ok(Json(CreateServiceTokenResponse { token }))
 }
 
 #[derive(Serialize)]
@@ -492,6 +512,38 @@ pub async fn create_function_handle(
     Ok(Json(CreateFunctionHandleResponse {
         handle: String::from(handle),
     }))
+}
+
+#[derive(Deserialize)]
+pub struct AnalyticsQueryRequest {
+    sql: String,
+    parameters: Option<serde_json::Map<String, JsonValue>>,
+    #[serde(rename = "timeoutMs")]
+    timeout_ms: Option<u64>,
+}
+
+pub async fn analytics_query(
+    MtState(st): MtState<LocalAppState>,
+    ExtractActionIdentity {
+        identity,
+        component_id,
+    }: ExtractActionIdentity,
+    Json(req): Json<AnalyticsQueryRequest>,
+) -> Result<impl IntoResponse, HttpResponseError> {
+    if !component_id.is_root() {
+        return Err(anyhow::anyhow!(ErrorMetadata::bad_request(
+            "AnalyticsNotInComponents",
+            "analytics.query is not available in components",
+        ))
+        .into());
+    }
+    let parameters = req.parameters.map(|p| JsonValue::Object(p).to_string());
+    let result = st
+        .application
+        .runner()
+        .analytics_query(identity, req.sql, parameters, req.timeout_ms)
+        .await?;
+    Ok(Json(result))
 }
 
 pub async fn vector_search(

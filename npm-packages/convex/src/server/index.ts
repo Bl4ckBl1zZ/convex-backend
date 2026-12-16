@@ -200,6 +200,7 @@ export {
   componentsGeneric,
   createFunctionHandle,
   type AnyChildComponents,
+  type ComponentEnvDefinition,
   type EnvDefinition,
   type EnvFromDefinition,
   type EnvFromAppDefinition,
@@ -223,6 +224,7 @@ export type {
 export type { Index, SearchIndex, VectorIndex } from "./schema.js";
 
 export { log } from "./log.js";
+export { signJwt } from "./sign_jwt.js";
 export type { AuditLogBody, AuditLogValue } from "./audit_logging.js";
 
 export type {

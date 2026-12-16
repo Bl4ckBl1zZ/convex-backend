@@ -10,10 +10,11 @@ import {
   type DailySpend,
   type PricedUsageState,
 } from "./lib/usageSpend";
-import { DailyChart, useChartDays } from "./DailyChart";
-import { UsagePlotSkeleton } from "./UsageChartSkeleton";
-import { UsageDataError } from "./TeamUsageError";
+import { DailyChart, selectableBarProps, useChartDays } from "./DailyChart";
+import { UsageSkeletonBlock } from "./UsageChartSkeleton";
+import { TeamUsageError, UsageDataError } from "./TeamUsageError";
 import { SERIES_COLORS } from "./UsageBySeriesChart";
+import { usageCsv, useUsageCsvExport } from "./ExportCsvButton";
 
 export type DailySpendSeries = {
   metric: string;
@@ -35,11 +36,11 @@ export function getDailySpendRows(
   ) {
     return undefined;
   }
-  const periods = pricedUsage.summaries.map(({ period, days }) => {
+  const periods = pricedUsage.summaries.map(({ period, days, teamSummary }) => {
     if (!days) {
       throw new Error("Daily spend needs usage read by day");
     }
-    return { period, days };
+    return { period, days, teamSummary };
   });
   const { days, unavailable } = getDailySpend(
     periods,
@@ -68,22 +69,38 @@ export function DailySpendChart({
   error,
   series,
   unavailable,
+  selectedDate,
+  setSelectedDate,
 }: {
   spend: DailySpend | undefined;
   error: boolean;
   series: DailySpendSeries[];
   // Titles of the resources whose spend can't be shown.
   unavailable: string[];
+  selectedDate: number | null;
+  setSelectedDate: (date: number | null) => void;
 }) {
   if (error) {
     return <UsageDataError entity="spend" />;
   }
   if (spend === undefined) {
-    return <UsagePlotSkeleton className="h-56" />;
+    return <UsageSkeletonBlock className="h-56" />;
   }
   return (
     <>
-      <DailySpendBars rows={spend.days} series={series} />
+      {series.length === 0 && unavailable.length === 0 ? (
+        <TeamUsageError
+          title="No spend"
+          description="No on-demand spend for the selected period. This does not include storage and deployment costs."
+        />
+      ) : (
+        <DailySpendBars
+          rows={spend.days}
+          series={series}
+          selectedDate={selectedDate}
+          setSelectedDate={setSelectedDate}
+        />
+      )}
       {unavailable.length > 0 && (
         <p className="text-xs text-content-secondary">
           Spend is unavailable for {unavailable.join(", ")}.
@@ -96,9 +113,13 @@ export function DailySpendChart({
 function DailySpendBars({
   rows,
   series,
+  selectedDate,
+  setSelectedDate,
 }: {
   rows: DailyPerTagMetrics[];
   series: DailySpendSeries[];
+  selectedDate: number | null;
+  setSelectedDate: (date: number | null) => void;
 }) {
   const { days } = useChartDays(rows);
   const data = useMemo(() => {
@@ -119,9 +140,34 @@ function DailySpendBars({
     [series],
   );
 
+  useUsageCsvExport(
+    days.length > 0 && series.length > 0
+      ? {
+          chartName: "spend",
+          firstDay: days[0],
+          lastDay: days[days.length - 1],
+          getCsv: () =>
+            usageCsv(
+              data,
+              ["Resource"],
+              series.map(({ metric, name }) => ({
+                key: metric,
+                pivotValues: [name],
+              })),
+              "spend",
+            ),
+        }
+      : null,
+  );
+
   return (
     <div className="h-56">
-      <DailyChart data={data} quantityType="spend" colorMap={colorMap}>
+      <DailyChart
+        data={data}
+        quantityType="spend"
+        colorMap={colorMap}
+        selectedDate={selectedDate}
+      >
         {series.map(({ metric, name, color }) => (
           <Bar
             key={metric}
@@ -130,6 +176,7 @@ function DailySpendBars({
             className={SERIES_COLORS[color - 1]}
             stackId="spend"
             isAnimationActive={false}
+            {...selectableBarProps(selectedDate, setSelectedDate)}
           />
         ))}
       </DailyChart>

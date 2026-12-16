@@ -9,6 +9,7 @@ import {
 } from "react";
 import { DownloadIcon } from "@radix-ui/react-icons";
 import { Button } from "@ui/Button";
+import { usePostHog } from "hooks/usePostHog";
 import { QuantityType } from "./lib/formatQuantity";
 
 const UNIT_BY_QUANTITY_TYPE: Record<QuantityType, string | null> = {
@@ -19,6 +20,13 @@ const UNIT_BY_QUANTITY_TYPE: Record<QuantityType, string | null> = {
   currency: "USD",
   spend: "USD",
 };
+
+// Rounds like `formatSpend`, without the currency symbol or grouping.
+const SPEND_CSV_FORMAT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+  useGrouping: false,
+});
 
 export type UsageCsvSeries = { key: string; pivotValues: string[] };
 
@@ -41,7 +49,11 @@ export function usageCsv(
       return [
         new Date(day.dateNumeric).toISOString().slice(0, 10),
         ...pivotValues,
-        hasData ? String(day[key] ?? 0) : "",
+        !hasData
+          ? ""
+          : quantityType === "spend"
+            ? SPEND_CSV_FORMAT.format(day[key] ?? 0)
+            : String(day[key] ?? 0),
       ];
     });
   });
@@ -83,6 +95,7 @@ export function useUsageCsvExport(exporter: UsageCsvExport | null) {
 }
 
 export function useUsageCsvExportButton(exportName: string | undefined) {
+  const { capture } = usePostHog();
   const [exporter, setExporter] =
     useState<RefObject<UsageCsvExport | null> | null>(null);
   const register = useCallback<RegisterUsageCsvExport>((ref) => {
@@ -100,6 +113,10 @@ export function useUsageCsvExportButton(exportName: string | undefined) {
         if (current === null) {
           return;
         }
+        capture("usage_csv_exported", {
+          exportName,
+          chartName: current.chartName,
+        });
         const fileName = [
           exportName,
           current.chartName,
