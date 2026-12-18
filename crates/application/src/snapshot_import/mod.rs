@@ -63,6 +63,7 @@ use common::{
         TRANSACTION_MAX_NUM_USER_WRITES,
         TRANSACTION_MAX_USER_WRITE_SIZE_BYTES,
     },
+    pause::Fault,
     runtime::{
         assert_send,
         Runtime,
@@ -130,10 +131,7 @@ use shape_inference::{
     ProdConfig,
 };
 use storage::Storage;
-use sync_types::{
-    backoff::Backoff,
-    Timestamp,
-};
+use sync_types::backoff::Backoff;
 use thousands::Separable;
 use usage_tracking::{
     CallType,
@@ -163,7 +161,10 @@ use crate::{
             ImportError,
         },
         import_file_storage::import_storage_table,
-        metrics::log_snapshot_import_age,
+        metrics::{
+            log_snapshot_import_age,
+            log_snapshot_import_retries_exhausted,
+        },
         parse::{
             parse_import_file,
             ImportDocumentStream,
@@ -249,9 +250,9 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
             },
             Err(e) => {
                 let mut e = wrap_import_err(e);
-                if e.is_bad_request()
-                    || self.backoff.failures() >= SNAPSHOT_IMPORT_MAX_SYSTEM_FAILURES
-                {
+                let retries_exhausted = !e.is_bad_request()
+                    && self.backoff.failures() >= SNAPSHOT_IMPORT_MAX_SYSTEM_FAILURES;
+                if e.is_bad_request() || retries_exhausted {
                     report_error(&mut e).await;
                     self.database
                         .execute_with_overloaded_retries(
@@ -270,6 +271,9 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
                             },
                         )
                         .await?;
+                    if retries_exhausted {
+                        log_snapshot_import_retries_exhausted(&e);
+                    }
                 } else {
                     anyhow::bail!(e);
                 }
@@ -288,30 +292,12 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
         ));
         let import_id = snapshot_import.developer_id();
         match self.attempt_perform_import(snapshot_import).await {
-            Ok((ts, num_rows_written)) => {
-                self.database
-                    .execute_with_overloaded_retries(
-                        Identity::system(),
-                        FunctionUsageTracker::new(),
-                        "snapshop_import_complete",
-                        |tx| {
-                            async {
-                                let mut import_model = SnapshotImportModel::new(tx);
-                                import_model
-                                    .complete_import(import_id, ts, num_rows_written)
-                                    .await?;
-                                Ok(())
-                            }
-                            .into()
-                        },
-                    )
-                    .await?;
-            },
+            Ok(()) => {},
             Err(e) => {
                 let mut e = wrap_import_err(e);
-                if e.is_bad_request()
-                    || self.backoff.failures() >= SNAPSHOT_IMPORT_MAX_SYSTEM_FAILURES
-                {
+                let retries_exhausted = !e.is_bad_request()
+                    && self.backoff.failures() >= SNAPSHOT_IMPORT_MAX_SYSTEM_FAILURES;
+                if e.is_bad_request() || retries_exhausted {
                     report_error(&mut e).await;
                     self.database
                         .execute_with_overloaded_retries(
@@ -330,6 +316,9 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
                             },
                         )
                         .await?;
+                    if retries_exhausted {
+                        log_snapshot_import_retries_exhausted(&e);
+                    }
                 } else {
                     anyhow::bail!(e);
                 }
@@ -363,7 +352,7 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
     async fn attempt_perform_import(
         &mut self,
         snapshot_import: ParsedDocument<SnapshotImport>,
-    ) -> anyhow::Result<(Timestamp, u64)> {
+    ) -> anyhow::Result<()> {
         self.fail_if_too_old(&snapshot_import)?;
         let (initial_schemas, import) = self.parse_import(snapshot_import.developer_id()).await?;
 
@@ -382,7 +371,11 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
         )
         .await?;
 
-        let object_attributes = (match &snapshot_import.object_key {
+        let object_key = snapshot_import
+            .object_key
+            .as_ref()
+            .context("missing object key")?;
+        let object_attributes = (match object_key {
             Ok(key) => {
                 self.snapshot_imports_storage
                     .get_fq_object_attributes(key)
@@ -406,9 +399,11 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
             .await;
 
         let pause_client = self.runtime.pause_client();
-        pause_client.wait("before_finalize_import").await;
+        if let Fault::Error(e) = pause_client.wait("before_finalize_import").await {
+            return Err(e);
+        }
         let (id, snapshot_import) = snapshot_import.into_id_and_value();
-        let (ts, _documents_deleted) = finalize_import(
+        let finalized = finalize_import(
             &self.database,
             Identity::system(),
             snapshot_import.member_id,
@@ -420,10 +415,15 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
                 import_format: snapshot_import.format,
             },
             Some(id.developer_id),
+            total_documents_imported,
             snapshot_import.requestor.clone(),
             usage.clone(),
         )
         .await?;
+        if finalized.is_none() {
+            return Ok(());
+        }
+        pause_client.wait("after_finalize_import").await;
 
         // Track usage for snapshot imports
         let tag = snapshot_import.requestor.usage_tag().to_string();
@@ -444,7 +444,7 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
             )
             .await;
 
-        Ok((ts, total_documents_imported))
+        Ok(())
     }
 
     async fn parse_import(
@@ -465,7 +465,7 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
                 .context("import not found")?
                 .into_value()
         };
-        let fq_key = match object_key {
+        let fq_key = match object_key.context("missing object key")? {
             Ok(key) => key,
             Err(key) => self.snapshot_imports_storage.fully_qualified_key(&key),
         };
@@ -604,7 +604,9 @@ async fn wait_for_import_worker<RT: Runtime>(
                     format!("import {import_id} not found"),
                 ))?;
         match &snapshot_import.state {
-            ImportState::Uploaded | ImportState::InProgress { .. } => {
+            ImportState::Uploading { .. }
+            | ImportState::Uploaded
+            | ImportState::InProgress { .. } => {
                 let token = tx.into_token()?;
                 application
                     .subscribe_and_wait_for_invalidation(token)
@@ -661,7 +663,10 @@ pub async fn do_import_from_object_key<RT: Runtime>(
 
     let snapshot_import = wait_for_import_worker(application, identity.clone(), import_id).await?;
     match &snapshot_import.state {
-        ImportState::Uploaded | ImportState::InProgress { .. } | ImportState::Completed { .. } => {
+        ImportState::Uploading { .. }
+        | ImportState::Uploaded
+        | ImportState::InProgress { .. }
+        | ImportState::Completed { .. } => {
             anyhow::bail!("should be WaitingForConfirmation, is {snapshot_import:?}")
         },
         ImportState::WaitingForConfirmation { .. } => {},
@@ -674,7 +679,8 @@ pub async fn do_import_from_object_key<RT: Runtime>(
 
     let snapshot_import = wait_for_import_worker(application, identity.clone(), import_id).await?;
     match &snapshot_import.state {
-        ImportState::Uploaded
+        ImportState::Uploading { .. }
+        | ImportState::Uploaded
         | ImportState::WaitingForConfirmation { .. }
         | ImportState::InProgress { .. } => {
             anyhow::bail!("should be done, is {snapshot_import:?}")
@@ -736,7 +742,7 @@ pub async fn clear_tables<RT: Runtime>(
         );
     }
 
-    let (_ts, documents_deleted) = finalize_import(
+    finalize_import(
         &application.database,
         identity.clone(),
         None,
@@ -746,11 +752,12 @@ pub async fn clear_tables<RT: Runtime>(
         table_mapping,
         AuditLogInfo::ClearTables,
         None,
+        0,
         requestor,
         usage.clone(),
     )
-    .await?;
-    Ok(documents_deleted)
+    .await?
+    .context("Expected table clear to finalize")
 }
 
 /// Reads all objects from a [`ParsedImport`] and writes them into the database.
@@ -1034,9 +1041,10 @@ async fn finalize_import<RT: Runtime>(
     imported_tables: TableMapping,
     audit_log_info: AuditLogInfo,
     import_id: Option<DeveloperDocumentId>,
+    documents_written: u64,
     requestor: ImportRequestor,
     usage: FunctionUsageTracker,
-) -> anyhow::Result<(Timestamp, u64)> {
+) -> anyhow::Result<Option<u64>> {
     // Ensure that schemas will be valid after the tables are activated.
     // TODO: we should be checking that `initial_schemas` matches the schemas at
     // time of commit
@@ -1045,11 +1053,12 @@ async fn finalize_import<RT: Runtime>(
     // If we inserted into an existing table, we're done because the table is
     // now populated and active.
     // If we inserted into an Hidden table, make it Active.
-    let (ts, documents_deleted, _occ_stats) = database
+    let (_, documents_deleted, _) = database
         .execute_with_overloaded_retries(identity, usage, "snapshot_import_finalize", |tx| {
             async {
                 if let Some(import_id) = import_id {
                     // Only finalize the import if it's in progress.
+                    let ts = *tx.begin_timestamp();
                     let mut snapshot_import_model = SnapshotImportModel::new(tx);
                     let snapshot_import_state = snapshot_import_model
                         .must_get(import_id)
@@ -1057,18 +1066,19 @@ async fn finalize_import<RT: Runtime>(
                         .into_value()
                         .state;
                     match snapshot_import_state {
-                        ImportState::InProgress { .. } => {},
-                        // This can happen if the import was canceled or somehow retried after
-                        // completion. These errors won't show up to
-                        // the user because they are already terminal states,
-                        // so we won't transition to a new state due to this error.
-                        ImportState::Failed(e) => anyhow::bail!("Import failed: {e}"),
-                        ImportState::Completed { .. } => {
-                            anyhow::bail!("Import already completed")
+                        ImportState::InProgress { .. } => {
+                            snapshot_import_model
+                                .complete_import(import_id, ts, documents_written)
+                                .await?;
+                        },
+                        ImportState::Failed(_) | ImportState::Completed { .. } => {
+                            return Ok(None);
                         },
                         // Indicates a bug -- we shouldn't be finalizing an import that hasn't
                         // started yet.
-                        ImportState::Uploaded | ImportState::WaitingForConfirmation { .. } => {
+                        ImportState::Uploading { .. }
+                        | ImportState::Uploaded
+                        | ImportState::WaitingForConfirmation { .. } => {
                             anyhow::bail!("Import is not in progress")
                         },
                     }
@@ -1155,13 +1165,13 @@ async fn finalize_import<RT: Runtime>(
                     )
                     .await?;
 
-                Ok(documents_deleted)
+                Ok(Some(documents_deleted))
             }
             .into()
         })
         .await?;
 
-    Ok((ts, documents_deleted))
+    Ok(documents_deleted)
 }
 
 /// Assign table numbers. There are numerous constraints:

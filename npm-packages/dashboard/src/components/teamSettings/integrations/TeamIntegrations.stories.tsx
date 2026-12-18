@@ -4,14 +4,21 @@ import {
   useHasCustomRolePermission,
   useIsCurrentMemberTeamAdmin,
 } from "api/roles";
-import { useStartIntegrationAuthorization } from "api/integrationLinks";
+import {
+  useStartIntegrationAuthorization,
+  useTeamIntegrationLinks,
+} from "api/integrationLinks";
 import {
   useDisconnectWorkOSTeam,
   useTeamWorkOSIntegration,
   useWorkOSTeamHealth,
 } from "api/workos";
 import { TeamResponse } from "generatedApi";
-import { flagDefaults, useLaunchDarkly } from "hooks/useLaunchDarkly";
+import {
+  flagDefaults,
+  useLaunchDarkly,
+  useLaunchDarklyReady,
+} from "hooks/useLaunchDarkly";
 import { TeamIntegrations } from "./TeamIntegrations";
 
 const team: TeamResponse = {
@@ -32,6 +39,7 @@ const meta = {
       ...flagDefaults,
       teamIntegrationsPage: true,
     });
+    mocked(useLaunchDarklyReady).mockReturnValue(true);
     mocked(useIsCurrentMemberTeamAdmin).mockReturnValue(true);
     mocked(useHasCustomRolePermission).mockReturnValue(false);
     mocked(useTeamWorkOSIntegration).mockReturnValue({
@@ -63,6 +71,7 @@ const meta = {
     });
     mocked(useDisconnectWorkOSTeam).mockReturnValue(fn());
     mocked(useStartIntegrationAuthorization).mockReturnValue(fn());
+    mocked(useTeamIntegrationLinks).mockReturnValue([]);
   },
 } satisfies Meta<typeof TeamIntegrations>;
 
@@ -80,6 +89,37 @@ export const WithIntegrationLinks: Story = {
         enabled_integrations: ["daytona", "daytona-staging"],
       },
     });
+  },
+};
+
+export const WithConnectedIntegrationLinks: Story = {
+  beforeEach: () => {
+    mocked(useLaunchDarkly).mockReturnValue({
+      ...flagDefaults,
+      teamIntegrationsPage: true,
+      enableIntegrationLinks: {
+        enabled_integrations: ["daytona", "daytona-staging"],
+      },
+    });
+    mocked(useTeamIntegrationLinks).mockReturnValue(
+      (["daytona", "daytona-staging"] as const).map((integration) => ({
+        integration,
+        status: integration === "daytona" ? "active" : "unlinkPending",
+        connectedTime: Date.parse("2026-12-01T00:00:00Z"),
+      })),
+    );
+  },
+};
+
+export const IntegrationLinkDetails: Story = {
+  beforeEach: WithConnectedIntegrationLinks.beforeEach,
+  play: async () => {
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Daytona options" }),
+    );
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "View details" }),
+    );
   },
 };
 

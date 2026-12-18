@@ -1,5 +1,6 @@
 import { NextApiRequest, GetServerSidePropsContext } from "next";
 import { WorkOS } from "@workos-inc/node";
+import { loginErrorPath } from "lib/loginError";
 
 let instance: WorkOS | undefined;
 
@@ -71,15 +72,9 @@ export interface WorkOSSession {
 export function loadSealedSessionFromRequest(
   req: NextApiRequest | GetServerSidePropsContext["req"],
 ) {
-  const cookieHeader = req.headers.cookie;
-  if (!cookieHeader) {
-    return null;
-  }
-
-  const sessionCookie = cookieHeader
-    .split(";")
-    .find((cookie) => cookie.trim().startsWith("wos-session="))
-    ?.split("=")[1];
+  const sessionCookie =
+    readCookie(req, sessionCookieName()) ??
+    readCookie(req, LEGACY_SESSION_COOKIE);
 
   if (!sessionCookie) {
     return null;
@@ -92,14 +87,103 @@ export function loadSealedSessionFromRequest(
   });
 }
 
-export function createSessionCookie(sealedSession: string): string {
-  const secure = process.env.NODE_ENV === "production" ? " Secure;" : "";
-  return `wos-session=${sealedSession}; Path=/; HttpOnly;${secure} SameSite=Lax; Max-Age=${60 * 60 * 24 * 14}`;
+function readCookie(
+  req: NextApiRequest | GetServerSidePropsContext["req"],
+  name: string,
+): string | undefined {
+  const prefix = `${name}=`;
+  return req.headers.cookie
+    ?.split(";")
+    .map((cookie) => cookie.trim())
+    .find((cookie) => cookie.startsWith(prefix))
+    ?.slice(prefix.length);
 }
 
-export function deleteSessionCookie(): string {
+// TODO: Remove the legacy fallback 14 days after this ships, once sessions
+// issued under the old name have expired.
+const LEGACY_SESSION_COOKIE = "wos-session";
+
+function sessionCookieName(): string {
+  return process.env.NODE_ENV === "production"
+    ? "__Host-wos-session"
+    : LEGACY_SESSION_COOKIE;
+}
+
+function expireCookie(name: string): string {
   const secure = process.env.NODE_ENV === "production" ? " Secure;" : "";
-  return `wos-session=deleted; Max-Age=-1; Path=/; HttpOnly;${secure} SameSite=Lax`;
+  return `${name}=deleted; Max-Age=-1; Path=/; HttpOnly;${secure} SameSite=Lax`;
+}
+
+function expireLegacySessionCookie(): string[] {
+  return sessionCookieName() === LEGACY_SESSION_COOKIE
+    ? []
+    : [expireCookie(LEGACY_SESSION_COOKIE)];
+}
+
+export function createSessionCookie(sealedSession: string): string[] {
+  const secure = process.env.NODE_ENV === "production" ? " Secure;" : "";
+  return [
+    `${sessionCookieName()}=${sealedSession}; Path=/; HttpOnly;${secure} SameSite=Lax; Max-Age=${60 * 60 * 24 * 14}`,
+    ...expireLegacySessionCookie(),
+  ];
+}
+
+export function deleteSessionCookie(): string[] {
+  return [expireCookie(sessionCookieName()), ...expireLegacySessionCookie()];
+}
+
+// Long enough to cover email verification, which returns to the callback with
+// the same `state`.
+const OAUTH_NONCE_MAX_AGE_SECONDS = 60 * 60;
+
+// The `__Host-` prefix stops other subdomains from setting this cookie.
+// Browsers only accept it with `Secure` and `Path=/`, so local HTTP
+// development uses the unprefixed name.
+export function oauthNonceCookieName(): string {
+  return process.env.NODE_ENV === "production"
+    ? "__Host-wos-oauth-nonce"
+    : "wos-oauth-nonce";
+}
+
+export function createOAuthNonceCookie(nonce: string): string {
+  const secure = process.env.NODE_ENV === "production" ? " Secure;" : "";
+  return `${oauthNonceCookieName()}=${nonce}; Path=/; HttpOnly;${secure} SameSite=Lax; Max-Age=${OAUTH_NONCE_MAX_AGE_SECONDS}`;
+}
+
+export function deleteOAuthNonceCookie(): string {
+  return expireCookie(oauthNonceCookieName());
+}
+
+// WorkOS sends a signed-out user to the fixed `/login` sign-out URI, which
+// drops any `returnTo`. This cookie carries the page to open after the next
+// login across that hop.
+const AFTER_LOGIN_MAX_AGE_SECONDS = 10 * 60;
+
+function afterLoginCookieName(): string {
+  return process.env.NODE_ENV === "production"
+    ? "__Host-convex-after-login"
+    : "convex-after-login";
+}
+
+export function createAfterLoginCookie(path: string): string {
+  const secure = process.env.NODE_ENV === "production" ? " Secure;" : "";
+  return `${afterLoginCookieName()}=${encodeURIComponent(path)}; Path=/; HttpOnly;${secure} SameSite=Lax; Max-Age=${AFTER_LOGIN_MAX_AGE_SECONDS}`;
+}
+
+export function readAfterLoginCookie(req: NextApiRequest): string | undefined {
+  const value = readCookie(req, afterLoginCookieName());
+  if (value === undefined) {
+    return undefined;
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+}
+
+export function deleteAfterLoginCookie(): string {
+  return expireCookie(afterLoginCookieName());
 }
 
 async function refreshCookieSession(
@@ -236,9 +320,10 @@ export function withPageAuthRequired(
       if (error instanceof WorkOSUnavailableError) {
         return {
           redirect: {
-            destination: `/login-error?returnTo=${encodeURIComponent(
+            destination: loginErrorPath(
               context.resolvedUrl,
-            )}`,
+              "auth_service_unavailable",
+            ),
             permanent: false,
           },
         };
