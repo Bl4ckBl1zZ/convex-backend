@@ -30,6 +30,8 @@ import {
   shouldAllowAnonymousDevelopment,
 } from "./lib/deploymentSelection.js";
 import { ensureLoggedIn } from "./lib/login.js";
+import { detectAiAgent } from "./lib/utils/aiAgent.js";
+import { pointAtAuthMd } from "./lib/authMdReminder.js";
 import { handleAnonymousDeployment } from "./lib/localDeployment/anonymous.js";
 import { fetchDeploymentCanonicalUrls } from "./lib/deploy2.js";
 import { tagSentryWithDeployment } from "./lib/utils/sentryDeploymentTags.js";
@@ -258,6 +260,9 @@ export async function _deploymentCredentialsOrConfigure(
                 default: "no",
               });
       if (shouldPromptForLogin === "no") {
+        if (!hasAuth && (await detectAiAgent()) !== null) {
+          pointAtAuthMd();
+        }
         const result = await handleAnonymousDeployment(ctx, {
           chosenConfiguration,
           deploymentName: deploymentSelection.deploymentName,

@@ -338,9 +338,7 @@ const deploymentInfo: Omit<DeploymentInfo, "deploymentUrl" | "adminKey"> = {
   workosIntegrationEnabled: false,
   healthDeployProgressEnabled: false,
   connectionStateCheckIntervalMs: 2500,
-  virtualizedFunctionsSidebarEnabled: false,
   environmentVariableSecretsEnabled: false,
-  estimateUsageLimitsCost: false,
   fastClearTableEnabled: false,
 };
 

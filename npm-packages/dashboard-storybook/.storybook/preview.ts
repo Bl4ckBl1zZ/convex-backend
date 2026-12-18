@@ -45,6 +45,7 @@ sb.mock(import("dashboard/src/hooks/useServerSideData.ts"), {
   spy: true,
 });
 sb.mock(import("dashboard/src/api/usage.ts"), { spy: true });
+sb.mock(import("dashboard/src/api/insights.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/auditLog.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/oauth.ts"), { spy: true });
 sb.mock(import("dashboard/src/api/referrals.ts"), { spy: true });
@@ -59,7 +60,7 @@ sb.mock(
     spy: true,
   },
 );
-sb.mock(import("dashboard/src/components/projectSettings/CustomDomains.tsx"), {
+sb.mock(import("dashboard/src/providers/DeploymentProvider.tsx"), {
   spy: true,
 });
 sb.mock(import("dashboard-common/src/lib/deploymentApi.ts"), {

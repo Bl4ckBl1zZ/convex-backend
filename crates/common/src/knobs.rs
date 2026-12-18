@@ -2420,6 +2420,10 @@ pub static S3_EXPORT_FOLD_CURRENT: LazyLock<bool> =
 pub static S3_EXPORT_FOLD_INTERVAL: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_FOLD_INTERVAL_SECS", 300)));
 
+/// How long a caught-up S3 export waits before it syncs its next page.
+pub static S3_EXPORT_MAX_BATCH_WAIT: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_MAX_BATCH_WAIT_SECS", 30)));
+
 /// Number of parallel Glue table writes in one S3 export page.
 pub static S3_EXPORT_GLUE_CONCURRENCY: LazyLock<usize> =
     LazyLock::new(|| env_config("S3_EXPORT_GLUE_CONCURRENCY", 8).max(1));
@@ -2430,6 +2434,10 @@ pub static S3_EXPORT_GLUE_CONCURRENCY: LazyLock<usize> =
 /// data file; `_ts` serves incremental reads.
 pub static S3_EXPORT_RETAINED_SNAPSHOTS: LazyLock<usize> =
     LazyLock::new(|| env_config("S3_EXPORT_RETAINED_SNAPSHOTS", 10).max(1));
+
+/// How long an S3 export table keeps a snapshot, for queries reading it.
+pub static S3_EXPORT_SNAPSHOT_MIN_AGE: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_SNAPSHOT_MIN_AGE_SECS", 21600)));
 
 /// Number of tables one S3 export page appends to in parallel.
 pub static S3_EXPORT_TABLE_CONCURRENCY: LazyLock<usize> =
