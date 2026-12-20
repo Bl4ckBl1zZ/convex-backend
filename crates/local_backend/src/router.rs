@@ -60,6 +60,7 @@ use utoipa_axum::router::OpenApiRouter;
 
 use crate::{
     app_metrics::{
+        active_subscriptions,
         cache_hit_percentage,
         cache_hit_percentage_top_k,
         failure_percentage_top_k,
@@ -71,12 +72,7 @@ use crate::{
         table_rate,
         udf_rate,
     },
-    backups::{
-        delete_backup_schedule,
-        get_backup_schedule,
-        request_cloud_backup,
-        set_backup_schedule,
-    },
+    backups::request_cloud_backup,
     canonical_urls::update_canonical_url,
     dashboard::{
         common_dashboard_api_router,
@@ -91,9 +87,9 @@ use crate::{
     deploy_config2,
     deployment_jwks::deployment_jwks,
     environment_variables::{
-        legacy_update_environment_variables,
         list_environment_variables,
         platform_router,
+        update_environment_variables,
     },
     http_actions::http_action_handler,
     logs::{
@@ -320,10 +316,7 @@ pub fn router(st: LocalAppState) -> Router {
     let dashboard_routes = common_dashboard_routes()
         .merge(local_only_dashboard_routes)
         // Environment variable routes
-        .route(
-            "/update_environment_variables",
-            post(legacy_update_environment_variables),
-        )
+        .route("/update_environment_variables", post(update_environment_variables))
         .route("/list_environment_variables", get(list_environment_variables))
         // Canonical URL routes
         .route("/update_canonical_url", post(update_canonical_url))
@@ -392,6 +385,7 @@ pub fn router(st: LocalAppState) -> Router {
             .merge(crate::integrations::platform_router())
             .merge(crate::deployment_state::platform_router())
             .merge(crate::snapshot_import::platform_router())
+            .merge(crate::backups::platform_router())
             // Streaming export ("data sync") API at /api/v1/data/sync.
             .merge(crate::streaming_export::platform_router())
             .split_for_parts();
@@ -402,13 +396,7 @@ pub fn router(st: LocalAppState) -> Router {
             "/openapi.json",
             axum::routing::get(move || async { platform_openapi_spec }),
         )
-        .route("/backups/request", post(request_cloud_backup))
-        .route(
-            "/backups/schedule",
-            get(get_backup_schedule)
-                .put(set_backup_schedule)
-                .delete(delete_backup_schedule),
-        );
+        .route("/backups/request", post(request_cloud_backup));
 
     let api_routes = Router::new()
         .merge(cli_routes)
@@ -557,6 +545,7 @@ where
         .route("/latency_percentiles", get(latency_percentiles))
         .route("/scheduled_job_lag", get(scheduled_job_lag))
         .route("/function_concurrency", get(function_concurrency))
+        .route("/active_subscriptions", get(active_subscriptions))
 }
 
 // Routes with the same handlers for the local backend + closed source backend

@@ -72,9 +72,15 @@ pub use backend_state::{
     UserStopState,
 };
 pub use backups::{
+    Backup,
+    BackupBase,
+    BackupScheduleBody,
+    BackupScheduleRequest,
     BackupScheduleResponse,
+    PublishedBackupSchedule,
     RequestCloudExportResponse,
     SetBackupScheduleRequest,
+    SetPublishedBackupScheduleRequest,
 };
 pub use deployments::{
     DeploymentClass,

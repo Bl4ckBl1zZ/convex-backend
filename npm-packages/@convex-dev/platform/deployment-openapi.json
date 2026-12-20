@@ -42,14 +42,7 @@
         },
         "responses": {
           "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UpdateEnvVarsResponse"
-                }
-              }
-            }
+            "description": ""
           }
         },
         "security": [
@@ -153,53 +146,6 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/PatchEnvVarsRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UpdateEnvVarsResponse"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "Deploy Key": []
-          },
-          {
-            "OAuth Team Token": []
-          },
-          {
-            "Team Token": []
-          },
-          {
-            "OAuth Project Token": []
-          }
-        ]
-      }
-    },
-    "/update_environment_variables_dry_run": {
-      "post": {
-        "tags": [
-          "Environment Variables",
-          "alpha"
-        ],
-        "summary": "Dry run of an update of environment variables",
-        "description": "Report what `POST /update_environment_variables` would do with the same\nchanges, without applying them.",
-        "operationId": "update_environment_variables_dry_run",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateEnvVarsDryRunRequest"
               }
             }
           },
@@ -1235,10 +1181,48 @@
         "tags": [
           "Imports"
         ],
-        "summary": "Create an import job from a file",
+        "summary": "Create an import job",
+        "description": "Send multipart form data to upload a whole file in one request. The entire\nmultipart request body is limited to 64 MiB by default. For larger files,\ncreate the job with JSON and upload the file in parts.\n\nBy default, an import job more than 7 days old is marked failed if it is\nstill uploading, awaiting confirmation, or starting preparation or\nexecution.",
         "operationId": "create_import",
         "requestBody": {
           "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "format"
+                ],
+                "properties": {
+                  "tableName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Required for CSV and JSON imports. Omit for ZIP imports."
+                  },
+                  "componentPath": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Defaults to the root app."
+                  },
+                  "format": {
+                    "$ref": "#/components/schemas/ImportFormatArg"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "default": "requireEmpty",
+                    "enum": [
+                      "append",
+                      "replace",
+                      "replaceAll",
+                      "requireEmpty"
+                    ]
+                  }
+                }
+              }
+            },
             "multipart/form-data": {
               "schema": {
                 "type": "object",
@@ -1251,18 +1235,14 @@
                     "$ref": "#/components/schemas/ImportFormatArg"
                   },
                   "mode": {
-                    "oneOf": [
-                      {
-                        "type": "string",
-                        "enum": [
-                          "append",
-                          "replace",
-                          "replaceAll",
-                          "requireEmpty"
-                        ]
-                      }
-                    ],
-                    "default": "requireEmpty"
+                    "type": "string",
+                    "default": "requireEmpty",
+                    "enum": [
+                      "append",
+                      "replace",
+                      "replaceAll",
+                      "requireEmpty"
+                    ]
                   },
                   "tableName": {
                     "type": "string",
@@ -1303,10 +1283,175 @@
             }
           },
           "400": {
-            "description": "Invalid multipart form or import options"
+            "description": "Invalid request body or import options, or multipart body exceeds the upload limit (`ImportRequestTooLarge`)"
           },
           "403": {
             "description": "Permission denied"
+          },
+          "413": {
+            "description": "Request body exceeds the gateway upload limit"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      }
+    },
+    "/imports/{id}/parts/{number}": {
+      "put": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Upload or replace a part of an import",
+        "description": "Different part numbers can upload in parallel. Wait for the response before\nsending another request for the same part number.",
+        "operationId": "upload_import_part",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import job ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "description": "Part number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 10000,
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Raw part bytes, up to 64 MiB",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": ""
+          },
+          "400": {
+            "description": "Invalid part number, unreadable or oversized part"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Import job not found"
+          },
+          "409": {
+            "description": "Import job is not uploading"
+          },
+          "413": {
+            "description": "Request body exceeds the gateway upload limit"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      }
+    },
+    "/imports/{id}/complete_upload": {
+      "post": {
+        "tags": [
+          "Imports"
+        ],
+        "summary": "Complete an import upload and start preparation",
+        "description": "Upload exactly parts 1 through `partCount` before completing. Each part\nmay be up to 64 MiB, and every part except the last must be at least 5 MiB.",
+        "operationId": "complete_import_upload",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Import job ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "partCount",
+                  "totalBytes"
+                ],
+                "properties": {
+                  "partCount": {
+                    "type": "integer",
+                    "format": "int32",
+                    "maximum": 10000,
+                    "minimum": 1
+                  },
+                  "totalBytes": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Combined size of all parts in bytes.",
+                    "minimum": 0
+                  }
+                },
+                "examples": [
+                  {
+                    "partCount": 1,
+                    "totalBytes": 1024
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Upload completed or job already left the uploading state"
+          },
+          "400": {
+            "description": "Invalid request body, part count, or uploaded parts"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Import job not found"
           }
         },
         "security": [
@@ -1455,6 +1600,405 @@
           },
           "409": {
             "description": "Import job has completed"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      }
+    },
+    "/backups": {
+      "get": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "List cloud backups",
+        "description": "Backups are returned newest first. Completed backups are visible until\nthey expire. Failed and canceled backups are visible for 30 days by default.",
+        "operationId": "list_backups",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of backups to return.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Cursor from a previous response to fetch the next page.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListBackupsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit or cursor"
+          },
+          "403": {
+            "description": "Permission denied"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      }
+    },
+    "/backups/{id}": {
+      "get": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "Get a cloud backup",
+        "operationId": "get_backup",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Backup ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backup"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid backup ID"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Backup not found"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      }
+    },
+    "/backups/schedule": {
+      "get": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "Get the deployment's backup schedule",
+        "description": "Returns null when no schedule is configured.\nRequires `deployment:backups:view`.",
+        "operationId": "get_backup_schedule",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "$ref": "#/components/schemas/BackupSchedule"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "Set the deployment's backup schedule",
+        "description": "Creates or replaces the deployment's single schedule. Requires\n`deployment:backups:configurePeriodic`.",
+        "operationId": "set_backup_schedule",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "frequency"
+                        ],
+                        "properties": {
+                          "frequency": {
+                            "type": "string",
+                            "enum": [
+                              "daily"
+                            ]
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "dayOfWeek",
+                          "frequency"
+                        ],
+                        "properties": {
+                          "dayOfWeek": {
+                            "oneOf": [
+                              {
+                                "type": "string",
+                                "enum": [
+                                  "sunday",
+                                  "monday",
+                                  "tuesday",
+                                  "wednesday",
+                                  "thursday",
+                                  "friday",
+                                  "saturday"
+                                ]
+                              }
+                            ],
+                            "description": "Day of the week in UTC."
+                          },
+                          "frequency": {
+                            "type": "string",
+                            "enum": [
+                              "weekly"
+                            ]
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "hourUtc",
+                      "minuteUtc"
+                    ],
+                    "properties": {
+                      "hourUtc": {
+                        "type": "integer",
+                        "format": "int32",
+                        "description": "Hour of the day in UTC.",
+                        "maximum": 23,
+                        "minimum": 0
+                      },
+                      "minuteUtc": {
+                        "type": "integer",
+                        "format": "int32",
+                        "description": "Minute of the hour in UTC.",
+                        "maximum": 59,
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "expirationDeltaSecs": {
+                        "type": "integer",
+                        "format": "int64",
+                        "description": "How long to keep each backup, in seconds.",
+                        "default": 604800,
+                        "maximum": 2592000,
+                        "minimum": 604800
+                      },
+                      "includeStorage": {
+                        "type": "boolean",
+                        "description": "Whether to include file storage in each backup.",
+                        "default": true
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupSchedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "BadJsonBody, InvalidBackupSchedule, InvalidCronspec, ExpirationTooShort, ExpirationTooLong, or ScheduledBackupsDisabled"
+          },
+          "403": {
+            "description": "Permission denied"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "Disable the deployment's backup schedule",
+        "description": "Requires `deployment:backups:disablePeriodic`.",
+        "operationId": "delete_backup_schedule",
+        "responses": {
+          "200": {
+            "description": "Backup scheduling disabled"
+          },
+          "403": {
+            "description": "Permission denied"
+          }
+        },
+        "security": [
+          {
+            "Deploy Key": []
+          },
+          {
+            "OAuth Team Token": []
+          },
+          {
+            "Team Token": []
+          },
+          {
+            "OAuth Project Token": []
+          }
+        ]
+      }
+    },
+    "/backups/restore": {
+      "post": {
+        "tags": [
+          "Backups"
+        ],
+        "summary": "Start restoring a backup",
+        "description": "Creates an import that replaces all tables once confirmed through the import\nAPI. Requires the `deployment:backups:import` permission.",
+        "operationId": "restore_backup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestoreBackupResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or unrestorable backup, or unsupported restore"
+          },
+          "403": {
+            "description": "Permission denied"
+          },
+          "404": {
+            "description": "Backup not found"
           }
         },
         "security": [
@@ -1986,6 +2530,344 @@
             "description": "The topics this log stream is subscribed to. `null` means subscribed to\nall topics, including ones added in the future."
           }
         }
+      },
+      "Backup": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BackupBase"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "expirationTime"
+                ],
+                "properties": {
+                  "expirationTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "requested"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BackupBase"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "startTime",
+                  "expirationTime",
+                  "progressMessage"
+                ],
+                "properties": {
+                  "startTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "expirationTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "progressMessage": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "inProgress"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BackupBase"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "startTime",
+                  "completedTime",
+                  "expirationTime",
+                  "sizeBytes"
+                ],
+                "properties": {
+                  "startTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "completedTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "expirationTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "sizeBytes": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "Size in bytes. Legacy backups with no stored size report zero.",
+                    "minimum": 0
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "complete"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BackupBase"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "startTime",
+                  "failedTime"
+                ],
+                "properties": {
+                  "startTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "failedTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "failed"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BackupBase"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "startTime",
+                  "canceledTime"
+                ],
+                "properties": {
+                  "startTime": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "int64"
+                  },
+                  "canceledTime": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "canceled"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "description": "A cloud backup. All times are milliseconds since the Unix epoch."
+      },
+      "BackupBase": {
+        "type": "object",
+        "required": [
+          "id",
+          "sourceDeploymentName",
+          "includeStorage",
+          "requestedTime"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sourceDeploymentName": {
+            "type": "string"
+          },
+          "includeStorage": {
+            "type": "boolean"
+          },
+          "requestedTime": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "BackupSchedule": {
+        "allOf": [
+          {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "frequency"
+                ],
+                "properties": {
+                  "frequency": {
+                    "type": "string",
+                    "enum": [
+                      "daily"
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "dayOfWeek",
+                  "frequency"
+                ],
+                "properties": {
+                  "dayOfWeek": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "sunday",
+                          "monday",
+                          "tuesday",
+                          "wednesday",
+                          "thursday",
+                          "friday",
+                          "saturday"
+                        ]
+                      }
+                    ],
+                    "description": "Day of the week in UTC."
+                  },
+                  "frequency": {
+                    "type": "string",
+                    "enum": [
+                      "weekly"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "required": [
+              "hourUtc",
+              "minuteUtc"
+            ],
+            "properties": {
+              "hourUtc": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Hour of the day in UTC.",
+                "maximum": 23,
+                "minimum": 0
+              },
+              "minuteUtc": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Minute of the hour in UTC.",
+                "maximum": 59,
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "expirationDeltaSecs",
+              "includeStorage",
+              "nextRun"
+            ],
+            "properties": {
+              "expirationDeltaSecs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How long each backup is kept, in seconds (7 to 30 days).",
+                "minimum": 0
+              },
+              "includeStorage": {
+                "type": "boolean",
+                "description": "Whether file storage is included in each backup."
+              },
+              "nextRun": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When the next backup starts, in milliseconds since the Unix epoch."
+              }
+            }
+          }
+        ]
       },
       "ColumnSelection": {
         "type": "string",
@@ -3062,7 +3944,23 @@
       },
       "EnvVarStateResponse": {
         "type": "object",
-        "description": "A variable as it is before or after a change."
+        "description": "A variable as it is before or after a change.",
+        "required": [
+          "secret"
+        ],
+        "properties": {
+          "secret": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the variable is a secret: its value can be overwritten or\ndeleted, but not read back. Null while that is undecided; the value\nis then readable."
+          },
+          "detected": {
+            "type": "boolean",
+            "description": "True when the deployment chose `secret` from the variable's value\nbecause the change didn't specify it."
+          }
+        }
       },
       "ExcludedTag": {
         "type": "string",
@@ -3156,6 +4054,7 @@
         "oneOf": [
           {
             "type": "object",
+            "title": "Uploading",
             "required": [
               "state"
             ],
@@ -3170,6 +4069,7 @@
           },
           {
             "type": "object",
+            "title": "Preparing",
             "required": [
               "state"
             ],
@@ -3184,6 +4084,7 @@
           },
           {
             "type": "object",
+            "title": "Awaiting confirmation",
             "required": [
               "state"
             ],
@@ -3201,6 +4102,7 @@
           },
           {
             "type": "object",
+            "title": "Running",
             "required": [
               "progress",
               "state"
@@ -3219,6 +4121,7 @@
           },
           {
             "type": "object",
+            "title": "Completed",
             "required": [
               "result",
               "state"
@@ -3237,6 +4140,7 @@
           },
           {
             "type": "object",
+            "title": "Failed",
             "required": [
               "error",
               "state"
@@ -3366,6 +4270,24 @@
               "$ref": "#/components/schemas/EnvVarResponse"
             },
             "description": "Every environment variable in the deployment, sorted by name."
+          }
+        }
+      },
+      "ListBackupsResponse": {
+        "type": "object",
+        "required": [
+          "backups",
+          "pagination"
+        ],
+        "properties": {
+          "backups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Backup"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/PaginationMetadata"
           }
         }
       },
@@ -3823,6 +4745,35 @@
           "convexSite"
         ]
       },
+      "RestoreBackupRequest": {
+        "type": "object",
+        "required": [
+          "backupId"
+        ],
+        "properties": {
+          "backupId": {
+            "type": "string",
+            "description": "The ID of a completed, unexpired backup."
+          },
+          "sourceDeploymentName": {
+            "type": "string",
+            "description": "If provided, restore from this deployment. Defaults to the current\ndeployment."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RestoreBackupResponse": {
+        "type": "object",
+        "required": [
+          "importId"
+        ],
+        "properties": {
+          "importId": {
+            "type": "string",
+            "description": "The ID of the import. Use it to check progress and confirm the restore."
+          }
+        }
+      },
       "RotateLogStreamSecretResponse": {
         "oneOf": [
           {
@@ -4175,23 +5126,12 @@
               "null"
             ],
             "description": "Whether the variable's value differs from before: true when the update\ncreated the variable, deleted it or set a different value. A change of\nvisibility alone leaves it false. Null when the server doesn't say: a\ndry run never compares a new value with a secret's."
+          },
+          "detected": {
+            "type": "boolean",
+            "description": "True when the deployment chose `secret` from the variable's value\nbecause the change didn't specify it."
           }
         }
-      },
-      "UpdateEnvVarsDryRunRequest": {
-        "type": "object",
-        "required": [
-          "changes"
-        ],
-        "properties": {
-          "changes": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/UpdateEnvVarRequest"
-            }
-          }
-        },
-        "additionalProperties": false
       },
       "UpdateEnvVarsRequest": {
         "type": "object",

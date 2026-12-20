@@ -113,6 +113,10 @@ use model::{
         FILE_STORAGE_TABLE,
         FILE_STORAGE_VIRTUAL_TABLE,
     },
+    snapshot_import_parts::{
+        SnapshotImportPart,
+        SnapshotImportPartsModel,
+    },
     snapshot_imports::{
         types::{
             ImportFormat,
@@ -120,6 +124,7 @@ use model::{
             ImportRequestor,
             ImportState,
             SnapshotImport,
+            SnapshotImportObjectKey,
         },
         SnapshotImportModel,
     },
@@ -130,7 +135,12 @@ use shape_inference::{
     export_context::GeneratedSchema,
     ProdConfig,
 };
-use storage::Storage;
+use storage::{
+    ClientDrivenUploadPartToken,
+    ClientDrivenUploadToken,
+    Storage,
+    MAX_NUM_PARTS,
+};
 use sync_types::backoff::Backoff;
 use thousands::Separable;
 use usage_tracking::{
@@ -376,12 +386,12 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
             .as_ref()
             .context("missing object key")?;
         let object_attributes = (match object_key {
-            Ok(key) => {
+            SnapshotImportObjectKey::FullyQualified(key) => {
                 self.snapshot_imports_storage
                     .get_fq_object_attributes(key)
                     .await
             },
-            Err(key) => {
+            SnapshotImportObjectKey::Legacy(key) => {
                 self.snapshot_imports_storage
                     .get_object_attributes(key)
                     .await
@@ -466,8 +476,10 @@ impl<RT: Runtime> SnapshotImportExecutor<RT> {
                 .into_value()
         };
         let fq_key = match object_key.context("missing object key")? {
-            Ok(key) => key,
-            Err(key) => self.snapshot_imports_storage.fully_qualified_key(&key),
+            SnapshotImportObjectKey::FullyQualified(key) => key,
+            SnapshotImportObjectKey::Legacy(key) => {
+                self.snapshot_imports_storage.fully_qualified_key(&key)
+            },
         };
         let import = parse_import_file(
             format.clone(),
@@ -535,6 +547,172 @@ pub async fn start_stored_import<RT: Runtime>(
         )
         .await?;
     Ok(id)
+}
+
+pub async fn start_upload<RT: Runtime>(
+    application: &Application<RT>,
+    identity: Identity,
+    format: ImportFormat,
+    mode: ImportMode,
+    component_path: ComponentPath,
+) -> anyhow::Result<DeveloperDocumentId> {
+    let upload_token = application
+        .start_upload_for_snapshot_import(identity.clone())
+        .await?;
+    let (_, id, _) = application
+        .database
+        .execute_with_overloaded_retries(
+            identity,
+            FunctionUsageTracker::new(),
+            "snapshot_import_start_upload",
+            |tx| {
+                async {
+                    SnapshotImportModel::new(tx)
+                        .start_upload(
+                            format.clone(),
+                            mode,
+                            component_path.clone(),
+                            upload_token.clone(),
+                        )
+                        .await
+                }
+                .into()
+            },
+        )
+        .await?;
+    Ok(id)
+}
+
+pub async fn upload_part<RT: Runtime>(
+    application: &Application<RT>,
+    identity: Identity,
+    import_id: DeveloperDocumentId,
+    part_number: u16,
+    bytes: Bytes,
+) -> anyhow::Result<()> {
+    identity.require_operation(DeploymentOp::ImportBackups)?;
+    let upload_token = {
+        let mut tx = application.begin(identity.clone()).await?;
+        SnapshotImportModel::new(&mut tx)
+            .upload_token(import_id)
+            .await?
+    };
+    let size = bytes.len() as u64;
+    let part_token = application
+        .upload_part_for_snapshot_import(identity.clone(), upload_token, part_number, bytes)
+        .await?;
+    let part = SnapshotImportPart {
+        import_id,
+        part_number,
+        part_token: part_token.0,
+        size,
+    };
+    application
+        .database
+        .execute_with_overloaded_retries(
+            identity,
+            FunctionUsageTracker::new(),
+            "snapshot_import_record_part",
+            |tx| {
+                async {
+                    SnapshotImportModel::new(tx)
+                        .record_uploaded_part(part.clone())
+                        .await
+                }
+                .into()
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn complete_upload<RT: Runtime>(
+    application: &Application<RT>,
+    identity: Identity,
+    import_id: DeveloperDocumentId,
+    part_count: u16,
+    total_bytes: u64,
+) -> anyhow::Result<()> {
+    const MIN_PART_BYTES: u64 = 5 << 20;
+
+    identity.require_operation(DeploymentOp::ImportBackups)?;
+    let (upload_token, part_tokens) = {
+        let mut tx = application.begin(identity.clone()).await?;
+        let import = SnapshotImportModel::new(&mut tx)
+            .must_get(import_id)
+            .await?;
+        let ImportState::Uploading { upload_token } = import.into_value().state else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            (1..=MAX_NUM_PARTS).contains(&usize::from(part_count)),
+            ErrorMetadata::bad_request(
+                "InvalidImportPartCount",
+                format!("Part count must be between 1 and {MAX_NUM_PARTS}."),
+            )
+        );
+        let parts = SnapshotImportPartsModel::new(&mut tx)
+            .list(import_id)
+            .await?;
+        anyhow::ensure!(
+            parts.iter().map(|part| part.part_number).eq(1..=part_count),
+            ErrorMetadata::bad_request(
+                "InvalidImportParts",
+                format!("Expected exactly parts 1 through {part_count}."),
+            )
+        );
+        anyhow::ensure!(
+            parts.iter().map(|part| part.size).sum::<u64>() == total_bytes,
+            ErrorMetadata::bad_request(
+                "InvalidImportUploadSize",
+                "Uploaded parts do not add up to totalBytes.",
+            )
+        );
+        anyhow::ensure!(
+            parts
+                .iter()
+                .all(|part| part.part_number == part_count || part.size >= MIN_PART_BYTES),
+            ErrorMetadata::bad_request(
+                "ImportPartTooSmall",
+                "Every part except the last must be at least 5 MiB.",
+            )
+        );
+        let part_tokens = parts
+            .iter()
+            .map(|part| ClientDrivenUploadPartToken(part.part_token.clone()))
+            .collect();
+        (ClientDrivenUploadToken(upload_token), part_tokens)
+    };
+    // Local receipts carry only part numbers, so completion can assemble a
+    // concurrently replaced part. S3 rejects replacements with mismatched ETags.
+    let object_key = application
+        .finish_snapshot_import_upload(upload_token, part_tokens)
+        .await?;
+    if let Fault::Error(error) = application
+        .runtime()
+        .pause_client()
+        .wait("after_finish_import_upload")
+        .await
+    {
+        return Err(error);
+    }
+    application
+        .database
+        .execute_with_overloaded_retries(
+            identity,
+            FunctionUsageTracker::new(),
+            "snapshot_import_complete_upload",
+            |tx| {
+                async {
+                    SnapshotImportModel::new(tx)
+                        .complete_upload(import_id, object_key.clone())
+                        .await
+                }
+                .into()
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 pub async fn perform_import<RT: Runtime>(
