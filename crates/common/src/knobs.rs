@@ -1276,15 +1276,15 @@ pub static ISOLATE_MAX_HEAP_EXTRA_SIZE: LazyLock<usize> =
 pub static ISOLATE_MAX_ARRAY_BUFFER_TOTAL_SIZE: LazyLock<usize> =
     LazyLock::new(|| env_config("ISOLATE_MAX_ARRAY_BUFFER_TOTAL_SIZE", 1 << 26));
 
-/// The heap limit for a function run in the wasm runtime, in bytes. One budget
-/// covers what V8 splits between its heap and its ArrayBuffer pool, and it
-/// counts only what a deployment's modules and the function allocate, not the
-/// runtime's own globals. Defaults to V8's heap limit,
-/// `ISOLATE_MAX_USER_HEAP_SIZE` plus `ISOLATE_MAX_HEAP_EXTRA_SIZE`.
+/// The wasm heap limit in bytes, including module allocations and ArrayBuffers
+/// but excluding runtime globals. Defaults to V8's combined heap and
+/// ArrayBuffer limits; QuickJS allocation sizes differ from V8's.
 pub static WASM_UDF_MAX_HEAP_SIZE: LazyLock<usize> = LazyLock::new(|| {
     env_config(
         "WASM_UDF_MAX_HEAP_SIZE",
-        *ISOLATE_MAX_USER_HEAP_SIZE + *ISOLATE_MAX_HEAP_EXTRA_SIZE,
+        *ISOLATE_MAX_USER_HEAP_SIZE
+            + *ISOLATE_MAX_HEAP_EXTRA_SIZE
+            + *ISOLATE_MAX_ARRAY_BUFFER_TOTAL_SIZE,
     )
 });
 
@@ -1300,7 +1300,7 @@ pub static WASM_MODULE_EVALUATION_TIMEOUT: LazyLock<Duration> =
 /// allocator's bookkeeping and fragmentation, which a function that frees and
 /// reallocates in mixed sizes can make large since linear memory never shrinks.
 pub static WASM_UDF_MEMORY_HEADROOM_FACTOR: LazyLock<f64> =
-    LazyLock::new(|| env_config("WASM_UDF_MEMORY_HEADROOM_FACTOR", 2.0));
+    LazyLock::new(|| env_config("WASM_UDF_MEMORY_HEADROOM_FACTOR", 1.5));
 
 /// Chunk sizes: 1, 2, 3, ..., MAX_DYNAMIC_SMART_CHUNK_SIZE incrementing by 1.
 /// These chunk sizes allow small (common) batches to be handled in a single
@@ -1373,6 +1373,12 @@ pub static MYSQL_INDEX_SCAN_CONCURRENCY: LazyLock<NonZeroUsize> = LazyLock::new(
         NonZeroUsize::new(8).unwrap(),
     )
 });
+
+/// When nonzero, ZIP exports serve split-eligible V6 pages from the JOIN and
+/// verify this percentage against the split path. Zero serves from the split
+/// path.
+pub static MYSQL_INDEX_SCAN_SHADOW_PERCENT: LazyLock<u8> =
+    LazyLock::new(|| env_config("MYSQL_INDEX_SCAN_SHADOW_PERCENT", 0_u64).min(100) as u8);
 
 /// Minimum V6 index batch size per worker to justify the extra document-fetch
 /// round trip. Smaller batches use the index-to-documents JOIN.
@@ -2120,6 +2126,14 @@ pub static SYNC_WORKER_UPDATE_QUERIES_RETRY_MAX_BACKOFF_SECS: LazyLock<Duration>
 pub static MAX_IMPORT_AGE: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_secs(env_config("MAX_IMPORT_AGE_SECONDS", 7 * 24 * 60 * 60)));
 
+/// Retention for finished imports, measured from job creation.
+pub static MAX_FINISHED_IMPORT_AGE: LazyLock<Duration> = LazyLock::new(|| {
+    Duration::from_secs(env_config(
+        "MAX_FINISHED_IMPORT_AGE_SECONDS",
+        30 * 24 * 60 * 60,
+    ))
+});
+
 /// Maximum bytes in an imported JSONL or logical CSV line, including line
 /// endings. Quoted CSV fields can span physical lines.
 pub static SNAPSHOT_IMPORT_MAX_LINE_SIZE_BYTES: LazyLock<usize> =
@@ -2195,7 +2209,7 @@ pub static EXPORT_MAX_INFLIGHT_PREFETCH_BYTES: LazyLock<usize> = LazyLock::new(|
 
 /// The page size to the table iterator in the export worker.
 pub static EXPORT_WORKER_PAGE_SIZE: LazyLock<usize> =
-    LazyLock::new(|| env_config("EXPORT_WORKER_PAGE_SIZE", 1000));
+    LazyLock::new(|| env_config("EXPORT_WORKER_PAGE_SIZE", 2048));
 
 /// How often to update the client-facing progress message during export.
 pub static EXPORT_PROGRESS_UPDATE_INTERVAL: LazyLock<Duration> =
@@ -2420,6 +2434,10 @@ pub static S3_EXPORT_FOLD_CURRENT: LazyLock<bool> =
 pub static S3_EXPORT_FOLD_INTERVAL: LazyLock<Duration> =
     LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_FOLD_INTERVAL_SECS", 300)));
 
+/// How long a caught-up S3 export waits before it syncs its next page.
+pub static S3_EXPORT_MAX_BATCH_WAIT: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_MAX_BATCH_WAIT_SECS", 30)));
+
 /// Number of parallel Glue table writes in one S3 export page.
 pub static S3_EXPORT_GLUE_CONCURRENCY: LazyLock<usize> =
     LazyLock::new(|| env_config("S3_EXPORT_GLUE_CONCURRENCY", 8).max(1));
@@ -2430,6 +2448,10 @@ pub static S3_EXPORT_GLUE_CONCURRENCY: LazyLock<usize> =
 /// data file; `_ts` serves incremental reads.
 pub static S3_EXPORT_RETAINED_SNAPSHOTS: LazyLock<usize> =
     LazyLock::new(|| env_config("S3_EXPORT_RETAINED_SNAPSHOTS", 10).max(1));
+
+/// How long an S3 export table keeps a snapshot, for queries reading it.
+pub static S3_EXPORT_SNAPSHOT_MIN_AGE: LazyLock<Duration> =
+    LazyLock::new(|| Duration::from_secs(env_config("S3_EXPORT_SNAPSHOT_MIN_AGE_SECS", 21600)));
 
 /// Number of tables one S3 export page appends to in parallel.
 pub static S3_EXPORT_TABLE_CONCURRENCY: LazyLock<usize> =

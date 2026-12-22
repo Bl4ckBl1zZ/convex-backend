@@ -91,6 +91,7 @@ export const mockDeploymentInfo: DeploymentInfo = {
   TeamMemberLink: ({ name }: { name: string }) => (
     <span className="font-semibold">{name}</span>
   ),
+  DeployKeyLink: () => <span className="font-semibold">A deploy key</span>,
   Link: ({
     href,
     children,
@@ -120,9 +121,7 @@ export const mockDeploymentInfo: DeploymentInfo = {
   workosIntegrationEnabled: false,
   healthDeployProgressEnabled: true,
   connectionStateCheckIntervalMs: 2500,
-  virtualizedFunctionsSidebarEnabled: false,
   environmentVariableSecretsEnabled: true,
-  estimateUsageLimitsCost: false,
   fastClearTableEnabled: false,
   openFeedbackForm: () => {},
   captureEvent: () => {},

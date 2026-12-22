@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Fixed `api` and `internal` turning into `never` in projects with more than
+  about 1,400 modules, which made every reference fail with "Property 'x' does
+  not exist on type 'never'". Type checking is also faster in large projects.
+- `customJwt` auth providers accept `algorithm: "ES384"`, for JWTs signed with
+  P-384 keys.
+- `npx convex ai-files` is being retired, since `npx convex dev` now keeps
+  AGENTS.md pointing at the docs that ship in the `convex` package. `ai-files`
+  no longer installs agent skills, and `npx convex ai-files install` and
+  `npx convex ai-files update` remove the Convex skills an earlier version
+  installed. New projects are no longer asked to set up AI files, and
+  `npx convex dev` no longer says they are missing or out of date. The
+  `enable` subcommand was removed: delete `aiFiles.enabled` from `convex.json`
+  instead. The command is hidden from `npx convex --help`, and `install`,
+  `update`, `status`, `remove` and `disable` still work.
+
+## 1.52.0
+
+- Components can now declare `v.function()` environment variables.
+- When a coding agent runs `npx convex dev` without a Convex login, the CLI now
+  points it to https://convex.dev/auth.md, which explains how to get a cloud
+  deployment without an account. With `--once`, it prints again on exit; in
+  watch mode, it prints after the first push.
 - `npx convex dev` now exits with the error's exit code (1 unless the error sets
   another) when a push fails with an error it can't retry, such as declining
   the large index confirmation with `--prod`. Previously, it printed the error
@@ -10,6 +32,10 @@
   it works in actions and HTTP actions in the default Convex runtime as well as
   mutations. `ctx.auth.signJwt` in mutations is deprecated in favor of it and
   signs the same tokens.
+- The docs in the `convex` package now include a copy of
+  https://convex.dev/auth.md, which tells coding agents how to put an app online
+  for a user with no Convex account. The section `npx convex dev` adds to
+  `AGENTS.md`, and the `AGENTS.md` in the package, point to the copy.
 
 ## 1.51.2
 

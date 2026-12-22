@@ -34,6 +34,8 @@ import { useCurrentUsageBanner } from "components/header/UsageBanner";
 import { useIsDeploymentPaused } from "hooks/useIsDeploymentPaused";
 import { CloudImport } from "elements/BackupIdentifier";
 import { TeamMemberLink } from "elements/TeamMemberLink";
+import { TeamMemberAvatar } from "elements/TeamMemberAvatar";
+import { CurrentDeploymentDeployKeyLink } from "elements/DeployKeyLink";
 import { useLogDeploymentEvent } from "hooks/deploymentApi";
 import { useAccessToken } from "hooks/useServerSideData";
 import { Fallback } from "pages/500";
@@ -156,10 +158,7 @@ export function DeploymentInfoProvider({
   }, [accessToken]);
   const {
     connectionStateCheckIntervalMs,
-    healthDeployProgress,
-    virtualizedFunctionsSidebar,
     environmentVariableSecrets,
-    estimateUsageLimitsCost,
     fastClearTable,
   } = useLaunchDarkly();
   const [, openFeedbackForm] = useFeedbackFormOpen();
@@ -334,6 +333,8 @@ export function DeploymentInfoProvider({
         },
         Link,
         TeamMemberLink,
+        TeamMemberAvatar,
+        DeployKeyLink: CurrentDeploymentDeployKeyLink,
         CloudImport,
         ErrorBoundary: DeploymentErrorBoundary,
         DisconnectOverlay: CloudDashboardDisconnectOverlay,
@@ -342,11 +343,9 @@ export function DeploymentInfoProvider({
         deploymentsURI,
         isSelfHosted: false,
         workosIntegrationEnabled: true,
-        healthDeployProgressEnabled: healthDeployProgress,
+        healthDeployProgressEnabled: true,
         connectionStateCheckIntervalMs,
-        virtualizedFunctionsSidebarEnabled: virtualizedFunctionsSidebar,
         environmentVariableSecretsEnabled: environmentVariableSecrets,
-        estimateUsageLimitsCost,
         fastClearTableEnabled: fastClearTable,
       });
     };
@@ -366,10 +365,7 @@ export function DeploymentInfoProvider({
     isMissing,
     cloudDeploymentUrl,
     authRefreshKey,
-    healthDeployProgress,
-    virtualizedFunctionsSidebar,
     environmentVariableSecrets,
-    estimateUsageLimitsCost,
     fastClearTable,
   ]);
 

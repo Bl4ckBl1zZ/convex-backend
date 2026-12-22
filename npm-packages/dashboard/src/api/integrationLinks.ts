@@ -1,4 +1,4 @@
-import { useBBMutation } from "api/api";
+import { useBBMutation, useBBQuery } from "api/api";
 import { TeamResponse } from "generatedApi";
 
 type PendingIntegrationAuthorization = {
@@ -21,6 +21,28 @@ export function takePendingIntegrationAuthorization(
   } catch {
     return {};
   }
+}
+
+export function useTeamIntegrationLinks(teamId: number) {
+  const { data } = useBBQuery({
+    path: "/teams/{team_id}/integrations",
+    pathParams: { team_id: teamId },
+  });
+  return data?.links;
+}
+
+export function useUnlinkIntegration(
+  teamId: number,
+  integration: string,
+  name: string,
+) {
+  return useBBMutation({
+    path: "/teams/{team_id}/integrations/{integration}/unlink",
+    pathParams: { team_id: teamId, integration },
+    mutateKey: "/teams/{team_id}/integrations",
+    mutatePathParams: { team_id: teamId },
+    successToast: `Scheduled disconnection for ${name}.`,
+  });
 }
 
 export function useStartIntegrationAuthorization(

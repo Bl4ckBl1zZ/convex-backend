@@ -1,16 +1,7 @@
-import {
-  Disclosure,
-  DisclosurePanel,
-  DisclosureButton,
-} from "@headlessui/react";
-import {
-  ChevronUpIcon,
-  ChevronDownIcon,
-  ArrowRightIcon,
-} from "@radix-ui/react-icons";
-import { Button } from "@ui/Button";
+import { ArrowRightIcon } from "@radix-ui/react-icons";
+import { AuditLogEntry } from "@common/elements/AuditLogEntry";
+import { DeployKeyAvatar } from "@common/elements/DeployKeyAvatar";
 import { ReadonlyCode } from "@common/elements/ReadonlyCode";
-import { TimestampDistance } from "@common/elements/TimestampDistance";
 import { stringifyValue } from "@common/lib/stringifyValue";
 import {
   PlatformDeploymentResponse,
@@ -24,7 +15,9 @@ import { Link } from "@ui/Link";
 import { useDeploymentByName } from "api/deployments";
 import { BackupIdentifier } from "elements/BackupIdentifier";
 import { TeamMemberLink } from "elements/TeamMemberLink";
-import { Tooltip } from "@ui/Tooltip";
+import { TeamMemberAvatar } from "elements/TeamMemberAvatar";
+import { Avatar } from "elements/Avatar";
+import { DeployKeyLink } from "elements/DeployKeyLink";
 import { HelpTooltip } from "@ui/HelpTooltip";
 import { formatUsd } from "@common/lib/utils";
 import { useProjectById } from "api/projects";
@@ -38,6 +31,7 @@ type AuditLogEntryMetadata = {
   // Set on `agent:authorize` when the claim moved the agent's guest team
   // project into the team.
   movedProject?: { name: string; slug: string } | null;
+  agentRegistrationId?: string;
 };
 
 export function AuditLogItem({
@@ -51,58 +45,53 @@ export function AuditLogItem({
   memberId: number | null;
   members: MemberResponse[];
 }) {
+  const actorMember = members?.find((m) => m.id === memberId);
   return (
-    <Disclosure>
-      {({ open }) => (
-        <div
-          className="border-b px-6 py-2 last:border-b-0"
-          data-testid="audit-log-item"
-        >
-          <div className="grid grid-cols-[9fr_3fr]">
-            <span className="text-sm">
-              <AuditLogItemActor
-                entry={entry}
-                memberId={memberId}
-                members={members}
-              />{" "}
-              <EntryAction
-                action={entry.action}
-                metadata={entry.metadata as AuditLogEntryMetadata}
-                team={team}
-                members={members}
-              />
-            </span>
-            <span className="ml-auto flex gap-1">
-              <TimestampDistance date={new Date(entry.createTime)} />
-              <Tooltip tip="View entry" side="left" asChild>
-                <DisclosureButton
-                  as={Button}
-                  inline
-                  variant="neutral"
-                  size="xs"
-                  aria-label={open ? "Hide details" : "Show details"}
-                >
-                  {open ? <ChevronUpIcon /> : <ChevronDownIcon />}
-                </DisclosureButton>
-              </Tooltip>
-            </span>
-          </div>
-          <DisclosurePanel>
-            <ReadonlyCode
-              height={{
-                type: "content",
-              }}
-              disableLineNumbers
-              code={stringifyValue(
-                JSON.stringify(entry, undefined, 2),
-                true,
-              ).slice(1, -1)}
-              path={`${entry.createTime}`}
-            />
-          </DisclosurePanel>
-        </div>
-      )}
-    </Disclosure>
+    <AuditLogEntry
+      data-testid="audit-log-item"
+      time={entry.createTime}
+      source={auditLogSource(entry)}
+      leading={
+        entry.actor.kind === "system" ? (
+          <Avatar isSystem />
+        ) : isDeployKeyActor(entry) ? (
+          <DeployKeyAvatar />
+        ) : actorMember ? (
+          <TeamMemberAvatar
+            memberId={actorMember.id}
+            name={actorMember.name || actorMember.email}
+          />
+        ) : null
+      }
+      summary={
+        <>
+          <AuditLogItemActor
+            entry={entry}
+            memberId={memberId}
+            members={members}
+          />{" "}
+          <EntryAction
+            action={entry.action}
+            metadata={entry.metadata as AuditLogEntryMetadata}
+            team={team}
+            members={members}
+          />
+        </>
+      }
+      details={
+        <ReadonlyCode
+          height={{
+            type: "content",
+          }}
+          disableLineNumbers
+          code={stringifyValue(JSON.stringify(entry, undefined, 2), true).slice(
+            1,
+            -1,
+          )}
+          path={`${entry.createTime}`}
+        />
+      }
+    />
   );
 }
 
@@ -276,6 +265,24 @@ function EntryAction({
           removed {metadata.previous?.domain ? "the" : "a"} domain{" "}
           {metadata.previous?.domain && (
             <span className="font-semibold">{metadata.previous.domain}</span>
+          )}
+        </span>
+      );
+    case "team:wildcardDomain:create":
+      return (
+        <span>
+          added {metadata.current?.domain ? "the" : "a"} wildcard domain{" "}
+          {metadata.current?.domain && (
+            <span className="font-semibold">*.{metadata.current.domain}</span>
+          )}
+        </span>
+      );
+    case "team:wildcardDomain:delete":
+      return (
+        <span>
+          removed {metadata.previous?.domain ? "the" : "a"} wildcard domain{" "}
+          {metadata.previous?.domain && (
+            <span className="font-semibold">*.{metadata.previous.domain}</span>
           )}
         </span>
       );
@@ -963,6 +970,41 @@ function ProjectRoleUpdateEntry({
   );
 }
 
+function auditLogSource(entry: AuditLogEventResponse) {
+  const { actor } = entry;
+  if (actor.kind === "integration") {
+    return "Integration";
+  }
+  if (
+    actor.kind === "token" &&
+    actor.client_id !== null &&
+    actor.client_id !== undefined
+  ) {
+    return "OAuth App";
+  }
+  if (actor.kind === "member") {
+    return typeof (entry.metadata as AuditLogEntryMetadata)
+      .agentRegistrationId === "string"
+      ? "AI Agent"
+      : "Dashboard";
+  }
+  if (
+    actor.kind === "token" &&
+    actor.member_id !== null &&
+    actor.member_id !== undefined
+  ) {
+    return "Platform API";
+  }
+  return undefined;
+}
+
+function isDeployKeyActor(entry: AuditLogEventResponse) {
+  return (
+    entry.actor.kind === "token" &&
+    (entry.actor.member_id === null || entry.actor.member_id === undefined)
+  );
+}
+
 function AuditLogItemActor({
   entry,
   memberId,
@@ -978,12 +1020,24 @@ function AuditLogItemActor({
   if (entry.actor.kind === "integration") {
     return <span className="font-semibold">An OAuth application</span>;
   }
-  // A token actor with no associated member is a team-level deploy key.
-  if (
-    entry.actor.kind === "token" &&
-    (entry.actor.member_id === null || entry.actor.member_id === undefined)
-  ) {
-    return <span className="font-semibold">A Deploy Key</span>;
+  // A token actor with no associated member is a deploy key, a preview deploy
+  // key, or an integration-managed token.
+  if (isDeployKeyActor(entry) && entry.actor.kind === "token") {
+    const metadata = entry.metadata as AuditLogEntryMetadata;
+    const entity = metadata.current ?? metadata.previous;
+    return (
+      <DeployKeyLink
+        tokenId={entry.actor.token_id}
+        deploymentName={
+          metadata.noun === "deployment"
+            ? entity?.name
+            : (entity?.deploymentName ??
+              entity?.sourceDeploymentName ??
+              entity?.targetDeploymentName)
+        }
+        projectId={entity?.projectId}
+      />
+    );
   }
   const member = members?.find((m) => m.id === memberId);
   return member ? (

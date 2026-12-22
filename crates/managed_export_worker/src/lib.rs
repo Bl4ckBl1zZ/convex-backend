@@ -11,7 +11,10 @@ use common::{
     errors::report_error,
     execution_context::ExecutionId,
     fastrace_helpers::get_sampled_span_at_least,
-    knobs::DISABLE_S3_EXPORT,
+    knobs::{
+        DISABLE_S3_EXPORT,
+        S3_EXPORT_MAX_BATCH_WAIT,
+    },
     log_streaming::{
         LogEvent,
         LogSender,
@@ -78,7 +81,6 @@ mod metrics;
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const CONTINUOUS_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// About five minutes of retries, with the backoff capped at a minute.
 const MAX_CONSECUTIVE_FAILED_SYNCS: u32 = 10;
 /// About five minutes of retries, which covers a role whose CloudFormation
@@ -89,8 +91,7 @@ const MAX_USER_ERRORS: u32 = 10;
 /// spend their time.
 const SNAPSHOT_PAGE_TRACE_RATIO: f64 = 0.05;
 
-/// A caught-up export syncs every few seconds, and customers pay log stream
-/// egress per event.
+/// Customers pay log stream egress per event.
 const STATS_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -444,13 +445,12 @@ impl<RT: Runtime> S3ExportWorker<RT> {
             if current_state.is_none_or(|current| current.checkpoint != checkpoint) {
                 return Ok(());
             }
-            let next_write_ts = (*self.database.now_ts_for_reads()).succ()?;
             let token = tx.into_token()?;
             let invalidated = self.database.subscribe_and_wait_for_invalidation(token);
             tokio::select! {
+                // An edit to the export ends the wait.
                 result = invalidated => { result?; },
-                _ = self.database.wait_for_write_ts(next_write_ts) => {},
-                _ = self.runtime.wait(CONTINUOUS_POLL_INTERVAL) => {},
+                _ = self.runtime.wait(*S3_EXPORT_MAX_BATCH_WAIT) => {},
             }
         }
         Ok(())

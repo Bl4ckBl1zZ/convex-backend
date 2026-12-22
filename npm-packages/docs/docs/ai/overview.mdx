@@ -85,7 +85,6 @@ The Convex CLI can install and maintain AI helper files in your project:
 - A managed section in `AGENTS.md` and `CLAUDE.md` that points agents at the
   Convex docs shipped in the `convex` package, in `node_modules/convex/docs/`.
   These match the version you have installed.
-- Agent skills installed via `npx skills`
 
 Older versions also wrote `convex/_generated/ai/guidelines.md`.
 `npx convex ai-files update` removes it, unless you've edited it.
@@ -95,9 +94,6 @@ Use these commands to manage AI files:
 - `npx convex ai-files install` - Install or refresh AI files
 - `npx convex ai-files update` - Update to latest available AI files
 - `npx convex ai-files status` - Show what is installed and what is stale
-- `npx convex ai-files disable` - Suppress install and staleness messages in
-  `npx convex dev`
-- `npx convex ai-files enable` - Re-enable install and staleness messages
 - `npx convex ai-files remove` - Remove Convex-managed AI files
 
 The message preference and target agents are controlled in `convex.json` with:
@@ -143,6 +139,11 @@ bun x convex dev --once
 ```
 
 This command requires "full" internet access to download the binary.
+
+Without a login or deploy key, this runs an anonymous local deployment that only
+runs on the agent's machine. Agents deploying to the cloud for a user with no
+Convex account should follow [auth.md](https://convex.dev/auth.md). See
+[Which deployment an agent should use](/cli/agent-mode#which-deployment).
 
 ### Cloud dev deployments per agent
 

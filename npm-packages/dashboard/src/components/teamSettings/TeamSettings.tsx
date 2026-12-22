@@ -3,6 +3,7 @@ import {
   useTeamMembers,
   useDeleteTeam,
   useUpdateTeam,
+  useUpdateTeamSlug,
 } from "api/teams";
 import { usePaginatedProjects } from "api/projects";
 import { useTeamOrbSubscription } from "api/billing";
@@ -23,11 +24,11 @@ import { TeamNameForm } from "./TeamNameForm";
 import { TeamSlugForm } from "./TeamSlugForm";
 import { TeamIdSheet } from "./TeamIdSheet";
 import { DefaultRegionForm } from "./DefaultRegionForm";
-import { LegacyAdminKeys } from "./LegacyAdminKeys";
 import { TEAM_SETTINGS_SECTIONS } from "lib/sectionAnchors";
 
 export function TeamSettings({ team }: { team: TeamResponse }) {
   const updateTeam = useUpdateTeam(team.id);
+  const updateTeamSlug = useUpdateTeamSlug(team.id);
   const isTeamAdmin = useIsCurrentMemberTeamAdmin();
   // `team:update`/`team:delete` are admin-only by default; custom roles need
   // explicit grants.
@@ -72,7 +73,7 @@ export function TeamSettings({ team }: { team: TeamResponse }) {
       />
       <TeamSlugForm
         team={team}
-        onUpdateTeam={updateTeam}
+        onUpdateTeam={updateTeamSlug}
         canUpdate={canUpdate}
       />
       <TeamIdSheet team={team} />
@@ -81,7 +82,6 @@ export function TeamSettings({ team }: { team: TeamResponse }) {
         onUpdateTeam={updateTeam}
         canUpdate={canUpdate}
       />
-      <LegacyAdminKeys team={team} />
       <Sheet id={TEAM_SETTINGS_SECTIONS.deleteTeam.id}>
         <h3 className="mb-4">Delete Team</h3>
         <p className="mb-4">

@@ -2,6 +2,7 @@ import { Checkbox } from "@ui/Checkbox";
 import { Modal } from "@ui/Modal";
 import { TextInput } from "@ui/TextInput";
 import { ListTable, ListTableHeaderDetail } from "elements/ListTable";
+import { Avatar } from "elements/Avatar";
 import {
   listMinHeight,
   PendingRoleChangeBadge,
@@ -135,7 +136,7 @@ export function ProjectAdminFormModal({
           style={{ minHeight: listMinHeight(members.length) }}
           header={
             <>
-              {/* Aligns the label with the member names below the checkboxes. */}
+              {/* Aligns the label with the avatars after the checkboxes. */}
               <span className="size-3.5 shrink-0" aria-hidden="true" />
               Member
               <ListTableHeaderDetail>
@@ -161,9 +162,10 @@ export function ProjectAdminFormModal({
                 const isOriginalAdmin = originalAdmins.includes(member.id);
                 const isNewAdmin = newAdmins.includes(member.id);
                 return (
-                  <div
+                  <label
                     key={member.id}
-                    className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-background-tertiary"
+                    htmlFor={checkboxId}
+                    className="flex cursor-pointer items-center gap-3 px-4 py-3 transition-colors hover:bg-background-tertiary"
                   >
                     <Checkbox
                       id={checkboxId}
@@ -177,10 +179,11 @@ export function ProjectAdminFormModal({
                         );
                       }}
                     />
-                    <label
-                      htmlFor={checkboxId}
-                      className="flex min-w-0 grow cursor-pointer flex-col"
-                    >
+                    <Avatar
+                      name={member.name || member.email}
+                      hashKey={member.id.toString()}
+                    />
+                    <span className="flex min-w-0 grow flex-col">
                       {member.name && (
                         <span className="truncate text-sm text-content-primary">
                           {member.name}
@@ -195,12 +198,12 @@ export function ProjectAdminFormModal({
                       >
                         {member.email}
                       </span>
-                    </label>
+                    </span>
                     <PendingRoleChangeBadge
                       isOriginalAdmin={isOriginalAdmin}
                       isNewAdmin={isNewAdmin}
                     />
-                  </div>
+                  </label>
                 );
               })
             )}

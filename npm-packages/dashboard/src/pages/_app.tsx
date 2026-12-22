@@ -4,6 +4,7 @@ import type { AppProps } from "next/app";
 import { useRouter } from "next/router";
 import React from "react";
 import { ErrorBoundary } from "@sentry/nextjs";
+import { SpeedInsights } from "@vercel/speed-insights/next";
 import { SWRConfig } from "swr";
 import { swrConfig } from "hooks/swrConfig";
 import { DashboardLayout } from "layouts/DashboardLayout";
@@ -49,8 +50,11 @@ if (typeof window !== "undefined") {
   (window as any).isConsole = true;
 }
 
-const UNAUTHED_ROUTES = [
+// Rendered without the dashboard header and layout. `/accept` requires a
+// session, which its page checks.
+const STANDALONE_ROUTES = [
   "/404",
+  "/accept",
   "/login",
   "/login-error",
   "/signup",
@@ -67,6 +71,7 @@ export default function App({ Component, pageProps }: AppProps) {
         <meta name="description" content="Manage your Convex apps" />
         <Favicon />
       </Head>
+      <SpeedInsights />
       <UIProvider Link={Link}>
         <AuthProvider initialUser={pageProps.user}>
           <PostHogProvider>
@@ -90,7 +95,7 @@ function AppInner({ Component, pageProps }: Omit<AppProps, "router">) {
 
   const pathWithoutQueryString = router.asPath.split("?")[0].split("#")[0];
 
-  const inUnauthedRoute = UNAUTHED_ROUTES.some((r) =>
+  const inStandaloneRoute = STANDALONE_ROUTES.some((r) =>
     typeof r === "string" ? r === router.pathname : r.test(router.pathname),
   );
   // To share state across page transitions we load deployment data in this
@@ -115,7 +120,7 @@ function AppInner({ Component, pageProps }: Omit<AppProps, "router">) {
           >
             <ToastContainer />
 
-            {inUnauthedRoute ? (
+            {inStandaloneRoute ? (
               <Component {...pageProps} />
             ) : (
               <AuthedApp

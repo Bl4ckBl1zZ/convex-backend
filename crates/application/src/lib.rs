@@ -81,6 +81,7 @@ use common::{
     document::{
         DocumentUpdate,
         PackedDocument,
+        ParseDocument,
         ParsedDocument,
         CREATION_TIME_FIELD_PATH,
     },
@@ -152,6 +153,7 @@ use common::{
         NodeDependency,
         ObjectKey,
         QueryInvocation,
+        RawDeploymentCredential,
         RepeatableTimestamp,
         TableName,
         Timestamp,
@@ -207,6 +209,7 @@ use http_client::{
 use keybroker::{
     AdminIdentity,
     AdminIdentityPrincipal,
+    AllowedOps,
     DeploymentOp,
     ExportDownloadActor,
     Identity,
@@ -1808,9 +1811,21 @@ impl<RT: Runtime> Application<RT> {
         identity: Identity,
         request_metadata: RequestMetadata,
         format: ExportFormat,
-        component: ComponentId,
         request: ExportRequest,
     ) -> anyhow::Result<DeveloperDocumentId> {
+        Ok(self
+            .request_export_document(identity, request_metadata, format, request)
+            .await?
+            .developer_id())
+    }
+
+    pub async fn request_export_document(
+        &self,
+        identity: Identity,
+        request_metadata: RequestMetadata,
+        format: ExportFormat,
+        request: ExportRequest,
+    ) -> anyhow::Result<ParsedDocument<Export>> {
         identity.require_operation(DeploymentOp::CreateBackups)?;
         ensure_export_file_storage_within_limit(
             format,
@@ -1867,7 +1882,7 @@ impl<RT: Runtime> Application<RT> {
                     ErrorMetadata::bad_request(
                         "MaxCloudBackupsReached",
                         format!(
-                            "You have reached the maximum number of cloud backups ({max_backups}) \
+                            "You have reached the maximum number of backups ({max_backups}) \
                              allowed for your deployment, please delete some old backups first."
                         ),
                     ),
@@ -1883,7 +1898,7 @@ impl<RT: Runtime> Application<RT> {
         let snapshot_id = match (export_requested, export_in_progress) {
             (None, None) => {
                 ExportsModel::new(&mut tx)
-                    .insert_requested(format, component, requestor, expiration_ts_ns)
+                    .insert_requested(format, requestor, expiration_ts_ns)
                     .await
             },
             _ => Err(
@@ -1894,14 +1909,17 @@ impl<RT: Runtime> Application<RT> {
                     )),
             ),
         }?;
-        let component_id = component.serialize_to_string();
-        let component_path = tx.must_component_path(component)?;
+        let export = tx
+            .get(snapshot_id)
+            .await?
+            .context("Newly requested export is missing")?
+            .parse()?;
         self.commit_with_audit_log_events(
             tx,
             vec![DeploymentAuditLogEvent::RequestExport {
                 id: DeveloperDocumentId::from(snapshot_id).encode(),
-                component_id,
-                component: component_path,
+                component_id: None,
+                component: ComponentPath::root(),
                 format: format.audit_log_format().to_string(),
                 requestor: requestor.usage_tag().to_string(),
             }],
@@ -1909,7 +1927,7 @@ impl<RT: Runtime> Application<RT> {
             "request_export",
         )
         .await?;
-        Ok(snapshot_id.into())
+        Ok(export)
     }
 
     pub async fn export_download_identity(
@@ -1937,7 +1955,7 @@ impl<RT: Runtime> Application<RT> {
                 principal,
                 download_token,
                 true,
-                vec![DeploymentOp::DownloadBackups],
+                AllowedOps::Only(vec![DeploymentOp::DownloadBackups]),
                 self.runtime.system_time(),
                 actor.token_id,
                 None,
@@ -1961,6 +1979,28 @@ impl<RT: Runtime> Application<RT> {
             "ExportNotFound",
             format!("The requested export {id} was not found"),
         ))?;
+        self.download_export(tx, request_metadata, id, export).await
+    }
+
+    pub async fn get_zip_backup(
+        &self,
+        identity: Identity,
+        request_metadata: RequestMetadata,
+        id: DeveloperDocumentId,
+    ) -> anyhow::Result<(StorageGetStream, String)> {
+        let mut tx = self.begin(identity).await?;
+        let backup = ExportsModel::new(&mut tx).require_cloud_backup(id).await?;
+        self.download_export(tx, request_metadata, Either::Left(id), backup)
+            .await
+    }
+
+    async fn download_export(
+        &self,
+        mut tx: Transaction<RT>,
+        request_metadata: RequestMetadata,
+        id: Either<DeveloperDocumentId, Timestamp>,
+        export: ParsedDocument<Export>,
+    ) -> anyhow::Result<(StorageGetStream, String)> {
         let snapshot_id = DeveloperDocumentId::from(export.id()).encode();
         let component = export.component();
         let format = export.format();
@@ -1973,7 +2013,7 @@ impl<RT: Runtime> Application<RT> {
                 ..
             } => {
                 anyhow::ensure!(
-                    !exports.is_expired(expiration_ts),
+                    !ExportsModel::new(&mut tx).is_expired(expiration_ts),
                     ErrorMetadata::bad_request(
                         "ExportExpired",
                         "This export has expired and can no longer be downloaded.",
@@ -2945,15 +2985,9 @@ impl<RT: Runtime> Application<RT> {
         part_tokens: Vec<ClientDrivenUploadPartToken>,
     ) -> anyhow::Result<DeveloperDocumentId> {
         identity.require_operation(DeploymentOp::ImportBackups)?;
-        let object_key = self
-            .application_storage
-            .snapshot_imports_storage
-            .finish_client_driven_upload(upload_token, part_tokens)
-            .await?;
         let fq_key = self
-            .application_storage
-            .snapshot_imports_storage
-            .fully_qualified_key(&object_key);
+            .finish_snapshot_import_upload(upload_token, part_tokens)
+            .await?;
         start_stored_import(
             self,
             identity,
@@ -2964,6 +2998,18 @@ impl<RT: Runtime> Application<RT> {
             ImportRequestor::SnapshotImport,
         )
         .await
+    }
+
+    async fn finish_snapshot_import_upload(
+        &self,
+        upload_token: ClientDrivenUploadToken,
+        part_tokens: Vec<ClientDrivenUploadPartToken>,
+    ) -> anyhow::Result<FullyQualifiedObjectKey> {
+        let storage = &self.application_storage.snapshot_imports_storage;
+        let object_key = storage
+            .finish_client_driven_upload(upload_token, part_tokens)
+            .await?;
+        Ok(storage.fully_qualified_key(&object_key))
     }
 
     pub async fn upload_snapshot_import(
@@ -3614,7 +3660,10 @@ impl<RT: Runtime> Application<RT> {
     ) -> anyhow::Result<Identity> {
         let identity = match token {
             AuthenticationToken::Admin(token, acting_as) => {
-                let admin_identity = self.app_auth().check_key(token.to_string()).await?;
+                let admin_identity = self
+                    .app_auth()
+                    .check_key(RawDeploymentCredential::new(token))
+                    .await?;
 
                 match acting_as {
                     Some(acting_user) => {

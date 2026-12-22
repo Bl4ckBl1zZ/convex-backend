@@ -17,6 +17,8 @@ import {
 } from "generatedApi";
 import useSWR, { useSWRConfig } from "swr";
 
+const backupSchedulePath = "/api/v1/backups/schedule";
+
 // The response is a `Content-Disposition: attachment`, so clicking a link to it
 // starts a download instead of navigating away from the dashboard.
 function startDownload(url: string) {
@@ -114,7 +116,7 @@ export function useCancelExport(): (id: Id<"_exports">) => Promise<boolean> {
 export function useRequestDeploymentBackup() {
   const post = useDeploymentBackupPost();
   return (args: { includeStorage: boolean }) =>
-    post("/api/v1/backups/request", args, "Started a new backup.");
+    post("/api/v1/backups/request", "Started a new backup.", args);
 }
 
 export function useRestoreDeploymentBackup() {
@@ -122,26 +124,21 @@ export function useRestoreDeploymentBackup() {
   return (args: { sourceDeploymentName: string; exportId: Id<"_exports"> }) =>
     post(
       "/api/v1/backups/restore",
-      args,
       "Cloud backup restoration successfully requested.",
+      args,
     );
 }
 
 export function useDeleteDeploymentBackup() {
   const post = useDeploymentBackupPost();
   return (id: Id<"_exports">) =>
-    post(
-      `/api/export/set_expiration/${id}`,
-      // NB: this is a stopgap until the public delete endpoint ships
-      { expirationTsNs: (Date.now() - 24 * 60 * 60 * 1000) * 1_000_000 },
-      "Backup deleted.",
-    );
+    post(`/api/export/delete/${id}`, "Backup deleted.");
 }
 
 function useDeploymentBackupPost() {
   const deploymentUrl = useDeploymentUrl();
   const authHeader = useDeploymentAuthHeader();
-  return async (path: string, body: object, successToast: string) => {
+  return async (path: string, successToast: string, body?: object) => {
     try {
       await fetchDeploymentBackup(
         deploymentUrl + path,
@@ -177,6 +174,18 @@ async function fetchDeploymentBackup(
   });
   if (!res.ok) {
     const error = await res.json().catch(() => null);
+    if (
+      method === "PUT" &&
+      url.endsWith(backupSchedulePath) &&
+      res.status === 400 &&
+      (error?.code === "PeriodicCloudBackupsDisabled" ||
+        error?.code === "ScheduledBackupsDisabled")
+    ) {
+      const message =
+        "Scheduled backups are not enabled on this deployment yet. Plan changes can take a minute to apply, so please try again shortly.";
+      toast("error", message);
+      throw new Error(message);
+    }
     reportHttpError(method, url, {
       code: error?.code ?? String(res.status),
       message: error?.message ?? res.statusText,
@@ -192,7 +201,7 @@ async function fetchDeploymentBackup(
 function useDeploymentBackupScheduleKey() {
   const deploymentUrl = useDeploymentUrl();
   const authHeader = useDeploymentAuthHeader();
-  return [`${deploymentUrl}/api/v1/backups/schedule`, authHeader] as const;
+  return [deploymentUrl + backupSchedulePath, authHeader] as const;
 }
 
 export function useGetDeploymentBackupSchedule(enabled: boolean) {

@@ -356,13 +356,6 @@ pub trait Persistence: Sync + Send + 'static {
         conflict_strategy: ConflictStrategy,
     ) -> anyhow::Result<()>;
 
-    /// Durably invalidates shadow state before administrative writes that may
-    /// bypass normal document/index write pairing, such as restores and
-    /// migration copies.
-    async fn invalidate_shadow(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     /// Persists entries read from an index backfill snapshot at their document
     /// timestamps. Replaying a chunk must be idempotent.
     async fn write_index_backfill(&self, entries: &[IndexBackfillEntry]) -> anyhow::Result<()> {
@@ -902,6 +895,11 @@ pub async fn new_static_repeatable_recent(
             RepeatableReason::MaxRepeatableTsPersistence,
         )),
     }
+}
+
+tokio::task_local! {
+    /// Per-scan override, scoped to the construction of an index stream.
+    pub static INDEX_SCAN_SHADOW_PERCENT: u8;
 }
 
 /// PersistenceSnapshot can perform reads from Persistence at a given

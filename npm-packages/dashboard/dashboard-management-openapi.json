@@ -73,6 +73,23 @@
     "/member_data": {
       "get": {
         "operationId": "get_member_data",
+        "parameters": [
+          {
+            "name": "teamSlug",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/components/schemas/TeamSlug"
+                }
+              ]
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "",
@@ -1330,6 +1347,45 @@
         }
       }
     },
+    "/teams/{team_id}/integrations/{integration}/unlink": {
+      "post": {
+        "operationId": "unlink_team_integration",
+        "parameters": [
+          {
+            "name": "team_id",
+            "in": "path",
+            "description": "Team ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "integration",
+            "in": "path",
+            "description": "Integration slug, e.g. `daytona`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationLinkResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/teams/{team_id}/integrations/{integration}/start_authorization": {
       "post": {
         "operationId": "start_integration_authorization",
@@ -1650,81 +1706,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TeamResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{team_id}/legacy_admin_key_usage": {
-      "get": {
-        "summary": "Legacy admin key settings and usage for a team",
-        "operationId": "get_team_legacy_admin_key_usage",
-        "parameters": [
-          {
-            "name": "team_id",
-            "in": "path",
-            "description": "Team ID",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TeamLegacyAdminKeyUsageResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{team_id}/disable_legacy_admin_keys": {
-      "post": {
-        "summary": "Disable legacy admin keys for a team's deployments",
-        "description": "Deployments start rejecting legacy admin keys once their cached\nauthorization results expire, within a minute.",
-        "operationId": "disable_team_legacy_admin_keys",
-        "parameters": [
-          {
-            "name": "team_id",
-            "in": "path",
-            "description": "Team ID",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": ""
-          }
-        }
-      }
-    },
-    "/deployments/{deployment_name}/legacy_admin_key_usage": {
-      "get": {
-        "summary": "When a deployment last used a legacy admin key",
-        "operationId": "get_deployment_legacy_admin_key_usage",
-        "parameters": [
-          {
-            "name": "deployment_name",
-            "in": "path",
-            "description": "Deployment name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeploymentLegacyAdminKeyUsageResponse"
                 }
               }
             }
@@ -3866,6 +3847,8 @@
           "deleteTeamDomain",
           "createCustomDomain",
           "deleteCustomDomain",
+          "createWildcardDomain",
+          "deleteWildcardDomain",
           "startManualCloudBackup",
           "restoreFromCloudBackup",
           "configurePeriodicBackup",
@@ -4806,19 +4789,6 @@
         "format": "int64",
         "minimum": 0
       },
-      "DeploymentLegacyAdminKeyUsageResponse": {
-        "type": "object",
-        "properties": {
-          "lastUsedTime": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "When the deployment last accepted a legacy admin key, in milliseconds\nsince the epoch, or `null` if it never has. Recorded at most once a\nminute."
-          }
-        }
-      },
       "DeploymentReference": {
         "type": "string",
         "description": "An identifier that uniquely identifies this deployment within the project."
@@ -5660,23 +5630,6 @@
         "type": "string",
         "description": "An encrypted key for a deployment admin identity.",
         "deprecated": true
-      },
-      "LegacyAdminKeyDeploymentUsage": {
-        "type": "object",
-        "required": [
-          "deploymentName",
-          "lastUsedTime"
-        ],
-        "properties": {
-          "deploymentName": {
-            "type": "string"
-          },
-          "lastUsedTime": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Milliseconds since the epoch. Recorded at most once a minute."
-          }
-        }
       },
       "LinkAgentClaimArgs": {
         "type": "object",
@@ -7154,6 +7107,9 @@
           "team:domain:create",
           "team:domain:delete",
           "team:domain:view",
+          "team:wildcardDomain:create",
+          "team:wildcardDomain:delete",
+          "team:wildcardDomain:view",
           "team:projectTags:view",
           "team:token:create",
           "team:token:update",
@@ -7176,8 +7132,8 @@
           "deployment:insights:view",
           "deployment:backups:create",
           "deployment:backups:import",
-          "deployment:backups:configurePeriodic",
-          "deployment:backups:disablePeriodic",
+          "deployment:backups:configureSchedule",
+          "deployment:backups:disableSchedule",
           "deployment:backups:delete",
           "deployment:backups:view",
           "sso:enable",
@@ -7638,6 +7594,8 @@
           "teamMaxVectorBandwidth",
           "customDomainsEnabled",
           "maxCustomDomains",
+          "wildcardDomainsEnabled",
+          "maxWildcardDomains",
           "periodicBackupsEnabled",
           "maxCloudBackups",
           "maxChefTokens",
@@ -7711,6 +7669,13 @@
             "type": "integer",
             "format": "int64"
           },
+          "wildcardDomainsEnabled": {
+            "type": "boolean"
+          },
+          "maxWildcardDomains": {
+            "type": "integer",
+            "format": "int64"
+          },
           "periodicBackupsEnabled": {
             "type": "boolean"
           },
@@ -7778,29 +7743,6 @@
             "items": {
               "$ref": "#/components/schemas/IntegrationLinkResponse"
             }
-          }
-        }
-      },
-      "TeamLegacyAdminKeyUsageResponse": {
-        "type": "object",
-        "required": [
-          "deployments"
-        ],
-        "properties": {
-          "disabledTime": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "When the team disabled legacy admin keys, in milliseconds since the\nepoch, or `null` if they are allowed."
-          },
-          "deployments": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/LegacyAdminKeyDeploymentUsage"
-            },
-            "description": "The deployments that most recently used a legacy admin key while owned\nby this team, most recent first, up to 100."
           }
         }
       },

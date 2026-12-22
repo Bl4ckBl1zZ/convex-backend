@@ -671,9 +671,7 @@ async function removePointer(projectDir: string): Promise<FileChanges> {
 
 /**
  * Removes the block and the CLAUDE.md written for it, for a project with AI
- * files turned off. `npx convex ai-files disable` calls this straight away,
- * so the next agent session doesn't still see a block saying how to turn it
- * off.
+ * files turned off.
  */
 export async function removeAgentDocsPointer(
   projectDir: string,
@@ -722,10 +720,8 @@ export async function installAgentDocsPointer(
 /**
  * Printed when the block is written. When an agent is detected, it names the
  * page itself because agents usually see this before they read AGENTS.md
- * (Claude Code never loads a CLAUDE.md created mid-session); the opt-out
- * command stays in AGENTS.md's HTML comment for humans rather than here, so
- * coding agents don't run `ai-files disable` themselves when trying to keep a
- * working tree clean. For human runs, it prints a shorter confirmation.
+ * (Claude Code never loads a CLAUDE.md created mid-session). For human runs,
+ * it prints a shorter confirmation.
  */
 export function agentDocsWrittenMessage(
   files: string[],
@@ -735,7 +731,7 @@ export function agentDocsWrittenMessage(
   if (!isAgent) {
     return `${chalkStderr.green("✔")} Wrote ${files.join(" and ")} pointing coding agents at ${docsDir}${AGENT_DOCS_FIRST_PAGE}.`;
   }
-  return `${chalkStderr.green("✔")} Wrote ${files.join(" and ")}. AI agents: read ${docsDir}${AGENT_DOCS_FIRST_PAGE} before writing more Convex code.`;
+  return `${chalkStderr.green("✔")} Wrote ${files.join(" and ")}. ${agentDocsHintMessage(docsDir)}`;
 }
 
 /**
@@ -744,7 +740,7 @@ export function agentDocsWrittenMessage(
  * dirty it and come too late to help.
  */
 export function agentDocsHintMessage(docsDir: string): string {
-  return `AI agents: read ${docsDir}${AGENT_DOCS_FIRST_PAGE} before writing more Convex code.`;
+  return `AI agents: this Convex version may differ from your training data. Review your Convex code against ${docsDir}${AGENT_DOCS_FIRST_PAGE} before continuing.`;
 }
 
 /**

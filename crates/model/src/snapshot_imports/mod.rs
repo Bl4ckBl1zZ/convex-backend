@@ -1,9 +1,13 @@
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use common::{
     components::ComponentPath,
     document::{
+        CreationTime,
         ParseDocument,
         ParsedDocument,
     },
@@ -22,6 +26,7 @@ use database::{
     Transaction,
 };
 use errors::ErrorMetadata;
+use storage::ClientDrivenUploadToken;
 use sync_types::Timestamp;
 use types::ImportRequestor;
 use value::{
@@ -39,8 +44,13 @@ use self::types::{
     ImportState,
     ImportTableCheckpoint,
     SnapshotImport,
+    SnapshotImportObjectKey,
 };
 use crate::{
+    snapshot_import_parts::{
+        SnapshotImportPart,
+        SnapshotImportPartsModel,
+    },
     SystemIndex,
     SystemTable,
 };
@@ -105,12 +115,52 @@ impl<'a, RT: Runtime> SnapshotImportModel<'a, RT> {
         object_key: FullyQualifiedObjectKey,
         requestor: ImportRequestor,
     ) -> anyhow::Result<DeveloperDocumentId> {
-        let snapshot_import = SnapshotImport {
-            state: ImportState::Uploaded,
+        self.insert_import(
+            ImportState::Uploaded,
             format,
             mode,
             component_path,
-            object_key: Ok(object_key),
+            Some(object_key),
+            requestor,
+        )
+        .await
+    }
+
+    pub async fn start_upload(
+        &mut self,
+        format: ImportFormat,
+        mode: ImportMode,
+        component_path: ComponentPath,
+        upload_token: ClientDrivenUploadToken,
+    ) -> anyhow::Result<DeveloperDocumentId> {
+        self.insert_import(
+            ImportState::Uploading {
+                upload_token: upload_token.0,
+            },
+            format,
+            mode,
+            component_path,
+            None,
+            ImportRequestor::SnapshotImport,
+        )
+        .await
+    }
+
+    async fn insert_import(
+        &mut self,
+        state: ImportState,
+        format: ImportFormat,
+        mode: ImportMode,
+        component_path: ComponentPath,
+        object_key: Option<FullyQualifiedObjectKey>,
+        requestor: ImportRequestor,
+    ) -> anyhow::Result<DeveloperDocumentId> {
+        let snapshot_import = SnapshotImport {
+            state,
+            format,
+            mode,
+            component_path,
+            object_key: object_key.map(SnapshotImportObjectKey::FullyQualified),
             member_id: self.tx.identity().member_id(),
             checkpoints: None,
             requestor,
@@ -143,7 +193,8 @@ impl<'a, RT: Runtime> SnapshotImportModel<'a, RT> {
         let current_state = doc.state;
         let new_state = new_state(current_state.clone());
         match (&current_state, &new_state) {
-            (ImportState::Uploaded, ImportState::WaitingForConfirmation { .. })
+            (ImportState::Uploading { .. }, ImportState::Failed(..))
+            | (ImportState::Uploaded, ImportState::WaitingForConfirmation { .. })
             | (ImportState::Uploaded, ImportState::Failed(..))
             | (ImportState::WaitingForConfirmation { .. }, ImportState::InProgress { .. })
             | (ImportState::WaitingForConfirmation { .. }, ImportState::Failed { .. })
@@ -198,36 +249,89 @@ impl<'a, RT: Runtime> SnapshotImportModel<'a, RT> {
 
     pub async fn confirm_import(&mut self, id: DeveloperDocumentId) -> anyhow::Result<()> {
         let current_state = self.must_get(id).await?.into_value().state;
-        // No-op if the import is already in progress or finished since the CLI may
-        // show a confirmation prompt when the import was confirmed in the dashboard.
-        if matches!(current_state, ImportState::WaitingForConfirmation { .. }) {
-            self.update_state(id, move |_| ImportState::InProgress {
-                progress_message: "Importing".to_string(),
-                checkpoint_messages: vec![],
-            })
-            .await?;
-        };
-        Ok(())
+        match current_state {
+            ImportState::WaitingForConfirmation { .. } => {
+                self.update_state(id, |_| ImportState::InProgress {
+                    progress_message: "Importing".to_string(),
+                    checkpoint_messages: vec![],
+                })
+                .await
+            },
+            // The CLI prompt may still be open after the dashboard confirms the import.
+            ImportState::InProgress { .. } | ImportState::Completed { .. } => Ok(()),
+            ImportState::Uploading { .. } => anyhow::bail!(ErrorMetadata::conflict(
+                "CannotConfirmImport",
+                "Cannot confirm an import that is still uploading"
+            )),
+            ImportState::Uploaded => anyhow::bail!(ErrorMetadata::conflict(
+                "CannotConfirmImport",
+                "Cannot confirm an import that is still preparing"
+            )),
+            ImportState::Failed(_) => anyhow::bail!(ErrorMetadata::conflict(
+                "CannotConfirmImport",
+                "Cannot confirm an import that has failed"
+            )),
+        }
     }
 
     pub async fn cancel_import(&mut self, id: DeveloperDocumentId) -> anyhow::Result<()> {
         let current_state = self.must_get(id).await?.into_value().state;
         match current_state {
-            ImportState::Uploaded
+            ImportState::Uploading { .. }
+            | ImportState::Uploaded
             | ImportState::WaitingForConfirmation { .. }
             | ImportState::InProgress { .. } => {
                 self.fail_import(id, "Import canceled".to_string()).await?
             },
-            ImportState::Completed { .. } => anyhow::bail!(ErrorMetadata::bad_request(
+            ImportState::Completed { .. } => anyhow::bail!(ErrorMetadata::conflict(
                 "CannotCancelImport",
                 "Cannot cancel an import that has completed"
             )),
-            ImportState::Failed(_) => anyhow::bail!(ErrorMetadata::bad_request(
-                "CannotCancelImport",
-                "Cannot cancel an import that has failed"
-            )),
+            ImportState::Failed(_) => {},
         }
         Ok(())
+    }
+
+    pub async fn upload_token(
+        &mut self,
+        id: DeveloperDocumentId,
+    ) -> anyhow::Result<ClientDrivenUploadToken> {
+        let import = self.must_get(id).await?;
+        let upload_token = Self::require_uploading(&import.state)?;
+        Ok(ClientDrivenUploadToken(upload_token.to_owned()))
+    }
+
+    pub async fn record_uploaded_part(&mut self, part: SnapshotImportPart) -> anyhow::Result<()> {
+        Self::require_uploading(&self.must_get(part.import_id).await?.state)?;
+        SnapshotImportPartsModel::new(self.tx)
+            .record_part(part)
+            .await
+    }
+
+    pub async fn complete_upload(
+        &mut self,
+        id: DeveloperDocumentId,
+        object_key: FullyQualifiedObjectKey,
+    ) -> anyhow::Result<()> {
+        let (id, mut import) = self.must_get(id).await?.into_id_and_value();
+        if matches!(import.state, ImportState::Uploading { .. }) {
+            import.state = ImportState::Uploaded;
+            import.object_key = Some(SnapshotImportObjectKey::FullyQualified(object_key));
+            SystemMetadataModel::new_global(self.tx)
+                .replace(id, import.try_into()?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn require_uploading(state: &ImportState) -> anyhow::Result<&str> {
+        let ImportState::Uploading { upload_token } = state else {
+            anyhow::bail!(ErrorMetadata::conflict(
+                "ImportNotUploading",
+                "Import job is not uploading",
+            ));
+        };
+        Ok(upload_token)
     }
 
     pub async fn complete_import(
@@ -250,6 +354,47 @@ impl<'a, RT: Runtime> SnapshotImportModel<'a, RT> {
     ) -> anyhow::Result<()> {
         self.update_state(id, move |_| ImportState::Failed(error_message))
             .await
+    }
+
+    pub async fn expire_stale_imports(
+        &mut self,
+        now: CreationTime,
+        max_age: Duration,
+        limit: usize,
+    ) -> anyhow::Result<usize> {
+        let state_field = Expression::Field("state.state".parse()?);
+        let is_state = |state| {
+            Expression::Eq(
+                Box::new(state_field.clone()),
+                Box::new(Expression::Literal(state)),
+            )
+        };
+        let query =
+            common::query::Query::full_table_scan(SNAPSHOT_IMPORTS_TABLE.clone(), Order::Asc)
+                .filter(Expression::Or(vec![
+                    is_state(maybe_val!("uploading")),
+                    is_state(maybe_val!("waiting_for_confirmation")),
+                ]));
+        let mut query_stream = ResolvedQuery::new(self.tx, TableNamespace::Global, query)?;
+        let mut expired = 0;
+        while expired < limit
+            && let Some(import) = query_stream.next(self.tx, None).await?
+        {
+            let age =
+                Duration::from_millis((f64::from(now) - f64::from(import.creation_time())) as u64);
+            if age > max_age {
+                let import: ParsedDocument<SnapshotImport> = import.parse()?;
+                let message = if matches!(import.state, ImportState::Uploading { .. }) {
+                    "Import upload expired. Start a new import to try again."
+                } else {
+                    "Import expired before confirmation. Start a new import to try again."
+                };
+                self.fail_import(import.developer_id(), message.to_string())
+                    .await?;
+                expired += 1;
+            }
+        }
+        Ok(expired)
     }
 
     pub async fn checkpoint_tablet_created(

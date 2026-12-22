@@ -5,9 +5,16 @@ import {
   WorkOSUnavailableError,
 } from "server/workos";
 import groupBy from "lodash/groupBy";
+import { loginErrorPath } from "lib/loginError";
 import { PlatformDeploymentResponse } from "@convex-dev/platform/managementApi";
-import { TeamResponse, ProjectDetails, MemberPreferences } from "generatedApi";
+import {
+  TeamResponse,
+  ProjectDetails,
+  MemberPreferences,
+  OptInToAccept,
+} from "generatedApi";
 import fetchRetryFactory from "fetch-retry";
+import { createOptInsCookie } from "lib/optInsCookie";
 import { getGoogleAnalyticsClientId } from "hooks/fetching";
 
 const getProps: GetServerSideProps<{
@@ -41,7 +48,7 @@ const getProps: GetServerSideProps<{
     if (error instanceof WorkOSUnavailableError) {
       // WorkOS is unreachable. Send the user to the retry pagerather
       res.writeHead(307, {
-        Location: `/login-error?returnTo=${encodeURIComponent(req.url || "/")}`,
+        Location: loginErrorPath(req.url || "/", "auth_service_unavailable"),
       });
       res.end();
       return { props: {} };
@@ -75,8 +82,13 @@ const getProps: GetServerSideProps<{
       "Google-Analytics-Client-Id": googleAnalyticsId,
     };
 
+    // On a team page, member_data returns only that team's projects and
+    // deployments.
+    const teamSlug = typeof query.team === "string" ? query.team : undefined;
+    const memberDataQuery =
+      teamSlug === undefined ? "" : `?${new URLSearchParams({ teamSlug })}`;
     const resp = await retryingFetch(
-      `${process.env.NEXT_PUBLIC_BIG_BRAIN_URL}/api/dashboard/member_data`,
+      `${process.env.NEXT_PUBLIC_BIG_BRAIN_URL}/api/dashboard/member_data${memberDataQuery}`,
       {
         headers,
         signal: controller.signal,
@@ -125,10 +137,7 @@ const getProps: GetServerSideProps<{
       teams: TeamResponse[];
       projects: ProjectDetails[];
       deployments: PlatformDeploymentResponse[];
-      optInsToAccept?: {
-        optIn: string;
-        message: string;
-      }[];
+      optInsToAccept?: OptInToAccept[];
       preferences?: MemberPreferences;
     } = await resp.json();
     const { team, project, deploymentName } = query;
@@ -169,8 +178,12 @@ const getProps: GetServerSideProps<{
 
     const projectsByTeam = groupBy(projects, (p: ProjectDetails) => p.teamId);
 
+    // A seeded list counts as loaded, so only seed the teams the response
+    // has projects for.
+    const seededTeams =
+      teamSlug === undefined ? teams : teams.filter((t) => t.slug === teamSlug);
     const initialProjectsByTeam = Object.fromEntries(
-      teams.map(({ id: teamId }) => [
+      seededTeams.map(({ id: teamId }) => [
         `/teams/${teamId}/projects`,
         {
           items: projectsByTeam[teamId] ?? [],
@@ -179,11 +192,20 @@ const getProps: GetServerSideProps<{
       ]),
     );
 
+    const teamSlugsById = new Map(teams.map((t) => [t.id, t.slug]));
+    const projectResponses = projects.flatMap((p: ProjectDetails) => {
+      const teamSlug = teamSlugsById.get(p.teamId);
+      return teamSlug === undefined ? [] : [{ ...p, teamSlug }];
+    });
+
     const initialIndividualProjects = Object.fromEntries(
-      projects.map(({ id: projectId }) => [
-        `/projects/${projectId}`,
-        projects.find((p: ProjectDetails) => p.id === projectId),
-      ]),
+      projectResponses.map((p) => [`/projects/${p.id}`, p]),
+    );
+
+    // Seeds `useProjectBySlug`, which gates connecting to the deployment on
+    // deployment pages.
+    const initialProjectsBySlug = Object.fromEntries(
+      projectResponses.map((p) => [`/teams/${p.teamId}/projects/${p.slug}`, p]),
     );
 
     const deploymentsByProject = groupBy(
@@ -201,6 +223,7 @@ const getProps: GetServerSideProps<{
       "/teams": teams,
       ...initialProjectsByTeam,
       ...initialIndividualProjects,
+      ...initialProjectsBySlug,
       ...initialDeployments,
       "/preferences": { preferences: preferences ?? {} },
     };
@@ -209,20 +232,25 @@ const getProps: GetServerSideProps<{
       initialData["/optins"] = { optInsToAccept };
     }
 
+    const redirectToAccept =
+      optInsToAccept &&
+      optInsToAccept.length > 0 &&
+      !resolvedUrl.startsWith("/accept");
+    if (redirectToAccept) {
+      res.appendHeader("Set-Cookie", createOptInsCookie(optInsToAccept));
+    }
+
     return {
       props: {
         accessToken: token.accessToken,
         initialData,
       },
-      redirect:
-        optInsToAccept &&
-        optInsToAccept.length > 0 &&
-        !resolvedUrl.startsWith("/accept")
-          ? {
-              destination: `/accept${resolvedUrl ? `?from=${encodeURIComponent(resolvedUrl)}` : ""}`,
-              permanent: false,
-            }
-          : undefined,
+      redirect: redirectToAccept
+        ? {
+            destination: `/accept${resolvedUrl ? `?from=${encodeURIComponent(resolvedUrl)}` : ""}`,
+            permanent: false,
+          }
+        : undefined,
     };
   } catch (e: unknown) {
     const isFetchError = e instanceof FetchError;

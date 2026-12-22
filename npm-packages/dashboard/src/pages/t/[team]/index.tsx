@@ -21,7 +21,6 @@ import { useCurrentTeam } from "api/teams";
 import { ProjectDetails, TeamResponse } from "generatedApi";
 import { useCreateProjectModalRequest } from "hooks/useCreateProjectModal";
 import { useProjectTagFilter } from "hooks/useProjectTagFilter";
-import { useLaunchDarkly } from "hooks/useLaunchDarkly";
 import {
   useCursorPagination,
   useSnapBackOnEmptyPage,
@@ -40,12 +39,14 @@ import { EmptySection } from "@common/elements/EmptySection";
 import { OpenInVercel } from "components/OpenInVercel";
 import { PaginationControls } from "elements/PaginationControls";
 import { useRouter } from "next/router";
+import { ProjectCardTarget, usePostHog } from "hooks/usePostHog";
 
 export { getServerSideProps } from "lib/ssr";
 
 export function TeamIndexPage() {
   const team = useCurrentTeam();
   const router = useRouter();
+  const { capture } = usePostHog();
 
   const viewFromQuery = (router.query.view as string | undefined) ?? "projects";
   const currentView = viewFromQuery;
@@ -55,6 +56,9 @@ export function TeamIndexPage() {
     : undefined;
 
   const handleViewChange = (view: string) => {
+    if (view === "projects" || view === "deployments") {
+      capture("team_landing_view_changed", { view });
+    }
     const query: Record<string, string> = {};
     if (view !== "projects") {
       query.view = view;
@@ -128,7 +132,6 @@ function TeamContent({
   );
 
   const [status, setStatus] = useState<ProjectStatus>("live");
-  const { tagEditUi } = useLaunchDarkly();
   const canViewDeleted = team.managedBy !== "vercel";
   const showDeleted = canViewDeleted && status === "deleted";
   const canListTags = useHasCustomRolePermission(
@@ -138,10 +141,9 @@ function TeamContent({
     true,
   );
   const [tagsFromUrl, setSelectedTags] = useProjectTagFilter();
-  // A `?tag=` in the URL filters the list only once the filter is shown and
-  // the member is known to be allowed to list tags, so neither a hidden
-  // filter nor a still-loading permission check applies one.
-  const selectedTags = tagEditUi && canListTags === true ? tagsFromUrl : [];
+  // A `?tag=` in the URL filters the list only once the member is known to be
+  // allowed to list tags, so a still-loading permission check doesn't apply one.
+  const selectedTags = canListTags === true ? tagsFromUrl : [];
 
   const clearFilters = () => {
     setProjectQuery("");
@@ -178,17 +180,15 @@ function TeamContent({
                 />
               </div>
             </Tooltip>
-            {tagEditUi && (
-              <ProjectTagFilter
-                teamId={team.id}
-                canListTags={canListTags}
-                selectedTag={selectedTags[0]}
-                onChangeTag={(tag) => setSelectedTags(tag ? [tag] : [])}
-                disabledReason={
-                  showDeleted ? NOT_AVAILABLE_FOR_DELETED : undefined
-                }
-              />
-            )}
+            <ProjectTagFilter
+              teamId={team.id}
+              canListTags={canListTags}
+              selectedTag={selectedTags[0]}
+              onChangeTag={(tag) => setSelectedTags(tag ? [tag] : [])}
+              disabledReason={
+                showDeleted ? NOT_AVAILABLE_FOR_DELETED : undefined
+              }
+            />
             <ProjectDisplayMenu
               showAsList={showAsList}
               onShowAsListChange={setShowAsList}
@@ -278,6 +278,7 @@ function ProjectGrid({
   showAsList: boolean;
 }) {
   const { pageSize, setPageSize } = useProjectsPageSize();
+  const { capture } = usePostHog();
 
   const debouncedQuery = debouncedProjectQuery;
   const {
@@ -300,6 +301,18 @@ function ProjectGrid({
     30000,
   );
   const hasFilters = !!debouncedQuery.trim() || selectedTags.length > 0;
+
+  const trackOpen =
+    (index: number) =>
+    (via: "card" | "quick_link", target: ProjectCardTarget) =>
+      capture("team_landing_project_opened", {
+        via,
+        target,
+        position: (currentPageNumber - 1) * pageSize + index + 1,
+        layout: showAsList ? "list" : "grid",
+        hasSearchQuery: !!debouncedQuery.trim(),
+        tagFilterCount: selectedTags.length,
+      });
 
   const projects = paginatedData?.items ?? [];
   const hasMore = paginatedData?.pagination.hasMore ?? false;
@@ -398,6 +411,7 @@ function ProjectGrid({
                   project={p}
                   listItem
                   searchQuery={debouncedQuery}
+                  onOpen={trackOpen(i)}
                 />
               </div>
             ))}
@@ -405,8 +419,13 @@ function ProjectGrid({
         )
       ) : (
         <div className="grid w-full grow grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-          {projects.slice(0, pageSize).map((p: ProjectDetails) => (
-            <ProjectCard key={p.id} project={p} searchQuery={debouncedQuery} />
+          {projects.slice(0, pageSize).map((p: ProjectDetails, i: number) => (
+            <ProjectCard
+              key={p.id}
+              project={p}
+              searchQuery={debouncedQuery}
+              onOpen={trackOpen(i)}
+            />
           ))}
         </div>
       )}

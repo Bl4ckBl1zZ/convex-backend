@@ -85,7 +85,6 @@ function arguments, and return values.
 | Function calls                                                               | Free: 1,000,000/month total<br/>Starter: 1,000,000/month included;<br/>$2.20 per additional 1,000,000 | 25,000,000/month included;<br/>$2 per additional 1,000,000 | Serverless: $2 per 1,000,000<br/>Dedicated: $0.20 per 1,000,000           | Serverless: $2 per 1,000,000<br/>Dedicated: $0.20 per 1,000,000           | Explicit client calls, scheduled executions, subscription updates, and file accesses count as function calls.                                                      |
 | Query / mutation compute                                                     | Free                                                                                                  | Free                                                       | Serverless: Free<br/>Dedicated: $0.45/GB-hour                             | Serverless: Free<br/>Dedicated: $0.45/GB-hour                             | Query and mutation compute is only billed on dedicated deployments.                                                                                                |
 | Action compute                                                               | Free: 20 GB-hours/month total<br/>Starter: 20 GB-hours/month included;<br/>$0.33/GB-hour additional   | 250 GB-hours included;<br/>$0.30/GB-hour additional        | Convex runtime: $0.16/GB-hour CPU time<br/>Node.js runtime: $0.32/GB-hour | Convex runtime: $0.16/GB-hour CPU time<br/>Node.js runtime: $0.32/GB-hour | Convex runtime: 64 MiB RAM.<br/>Node.js runtime: 512 MiB RAM, or 2048 MiB with [`node.defaultMemoryMb`](/config/convex-json.mdx#configuring-nodejs-action-memory). |
-| Code size                                                                    | 230 MB                                                                                                | 230 MB                                                     | 230 MB                                                                    | 230 MB                                                                    | Per deployment. See [bundling limits](/functions/bundling.mdx#code-size-limits).                                                                                   |
 | Function argument size                                                       | 16 MiB                                                                                                | 16 MiB                                                     | 16 MiB                                                                    | 16 MiB                                                                    | Node actions only support arguments up to 5MiB.                                                                                                                    |
 | Function return value size                                                   | 16 MiB                                                                                                | 16 MiB                                                     | 16 MiB                                                                    | 16 MiB                                                                    |                                                                                                                                                                    |
 | HTTP action response size                                                    | 100 MiB                                                                                               | 100 MiB                                                    | 100 MiB                                                                   | 100 MiB                                                                   | There is no specific limit on request size                                                                                                                         |
@@ -93,6 +92,9 @@ function arguments, and return values.
 | Log lines per query / mutation                                               | 256                                                                                                   | 256                                                        | 256                                                                       | 256                                                                       | Additional logs will be dropped.                                                                                                                                   |
 | Log lines per action                                                         | 1024                                                                                                  | 1024                                                       | 1024                                                                      | 1024                                                                      | Additional logs will be dropped.                                                                                                                                   |
 | [Log streaming](/production/integrations/log-streams/log-streams.mdx) limits | 4096 logs, flushed every 5 seconds                                                                    | 4096 logs, flushed every 5 seconds                         | 4096 logs, flushed every 5 seconds                                        | 4096 logs, flushed every 5 seconds                                        | How many logs can be buffered when streaming                                                                                                                       |
+
+For limits on the size of your deployed code, see
+[code size limits](/functions/bundling.mdx#code-size-limits).
 
 ## Deployment Classes
 
@@ -156,13 +158,30 @@ bursty traffic.
 |                                                                               |                 | Notes                                                                                                                   |
 | ----------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | Query/mutation execution time                                                 | 1 second        | Limit applies only to user code and doesn’t include database operations.                                                |
-| Convex runtime action execution time                                          | 30&nbsp;minutes |
-| Node runtime action execution time                                            | 10&nbsp;minutes |                                                                                                                         |
+| Convex runtime action execution time                                          | 30&nbsp;minutes | Some callers stop waiting after 5 minutes; see below.                                                                   |
+| Node runtime action execution time                                            | 25&nbsp;minutes | Some callers stop waiting after 5 minutes; see below.                                                                   |
 | Scheduled functions                                                           | 1000            | The number of other functions a single mutation can schedule.                                                           |
 | Scheduled function argument size                                              | 4 MiB           |                                                                                                                         |
 | Total size of all scheduled function arguments scheduled in a single mutation | 16 MiB          | Applies only to functions scheduled from mutations, not actions.                                                        |
 | Concurrent IO operations per function                                         | 1000            | The number of IO operations a single function can perform, e.g., a database operation, or a fetch request in an action. |
 | Outstanding scheduled functions                                               | 1,000,000       |                                                                                                                         |
+
+Some callers time out waiting for an action after 5 minutes, a limit we plan to
+remove:
+
+- Calls through the [HTTP API](/http-api/index.mdx#functions-api),
+  [`ConvexHttpClient`](/api/classes/browser.ConvexHttpClient), and
+  `npx convex run` fail after 5 minutes. The action keeps running, so retrying
+  can run it twice.
+- `ctx.runAction` calls from a Node.js action throw after 5 minutes. Calls from
+  a Convex runtime action don't have this limit.
+
+In the meantime, call longer actions from your app over WebSocket with
+[`ConvexReactClient`](/api/classes/react.ConvexReactClient) or
+[`ConvexClient`](/api/classes/browser.ConvexClient), or start them from a
+Node.js action with
+[`ctx.scheduler.runAfter`](/scheduling/scheduled-functions.mdx) if you don't
+need the return value.
 
 ## Transactions
 

@@ -26,7 +26,10 @@ use common::{
         dashboard_shape_json,
         reduced::ReducedShape,
     },
-    types::FunctionCaller,
+    types::{
+        FunctionCaller,
+        RawDeploymentCredential,
+    },
     RequestContext,
 };
 use database::IndexModel;
@@ -260,15 +263,11 @@ pub async fn check_admin_key(
     let allowed_ops = admin
         .allowed_ops()
         .map_err(|e| anyhow::anyhow!(e))?
-        .to_vec();
+        .as_legacy_ops();
     let is_read_only = admin.is_read_only();
-    let serialized_ops: Vec<serde_json::Value> = allowed_ops
-        .iter()
-        .map(|op| serde_json::to_value(op).unwrap())
-        .collect();
     Ok(Json(json!({
         "success": true,
-        "allowedOps": serialized_ops,
+        "allowedOps": allowed_ops,
         "isReadOnly": is_read_only,
     })))
 }
@@ -276,7 +275,8 @@ pub async fn check_admin_key(
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTestFunctionArgs {
-    admin_key: String,
+    #[schema(value_type = String)]
+    admin_key: RawDeploymentCredential,
     #[schema(value_type = Object)]
     bundle: ModuleJson,
     #[schema(value_type = Object)]
@@ -305,7 +305,7 @@ pub async fn run_test_function(
     let identity = must_be_admin_from_key(
         st.application.app_auth(),
         st.instance_name.clone(),
-        req.admin_key.clone(),
+        req.admin_key,
     )
     .await?;
     identity.require_operation(keybroker::DeploymentOp::RunTestQuery)?;

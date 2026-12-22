@@ -7,7 +7,10 @@ import type { RegionName } from "generatedApi";
 import { useCurrentTeam, useUpdateTeam } from "api/teams";
 import { useIsCurrentMemberTeamAdmin } from "api/roles";
 import { useRouter } from "next/router";
-import { useProvisionDeployment } from "api/deployments";
+import {
+  isNotAllowedError,
+  useProvisionDefaultDeployment,
+} from "api/deployments";
 import { Fieldset, Legend, RadioGroup } from "@headlessui/react";
 import { cn } from "@ui/cn";
 import { Sheet } from "@ui/Sheet";
@@ -28,14 +31,19 @@ export function ProvisionDeploymentForm({
   projectId,
   projectURI,
   deploymentType,
+  onCreateDenied,
 }: {
   projectId: number;
   projectURI: string;
   deploymentType: "prod" | "dev";
+  onCreateDenied: () => void;
 }) {
   const router = useRouter();
   const team = useCurrentTeam();
-  const provisionDeployment = useProvisionDeployment(projectId);
+  const provisionDefaultDeployment = useProvisionDefaultDeployment(
+    projectId,
+    deploymentType,
+  );
   const updateTeam = useUpdateTeam(team?.id ?? 0, /* toast */ false);
   const isAdmin = useIsCurrentMemberTeamAdmin();
 
@@ -46,13 +54,25 @@ export function ProvisionDeploymentForm({
       if (setAsDefault) {
         await updateTeam({ defaultRegion: region as RegionName });
       }
-      const { name } = await provisionDeployment({
-        type: deploymentType,
-        region: region as RegionName,
-      });
+      let name: string;
+      try {
+        name = await provisionDefaultDeployment(region as RegionName);
+      } catch (error) {
+        if (isNotAllowedError(error)) {
+          onCreateDenied();
+          return;
+        }
+        throw error;
+      }
       void router.replace(`${projectURI}/${name}`);
     },
-    [updateTeam, provisionDeployment, deploymentType, router, projectURI],
+    [
+      updateTeam,
+      provisionDefaultDeployment,
+      router,
+      projectURI,
+      onCreateDenied,
+    ],
   );
 
   return (

@@ -12,6 +12,7 @@ use serde::{
     Serialize,
 };
 use sync_types::Timestamp;
+use utoipa::ToSchema;
 use value::{
     codegen_convex_serialization,
     TabletId,
@@ -24,10 +25,16 @@ pub struct SnapshotImport {
     pub mode: ImportMode,
     pub component_path: ComponentPath,
     // TODO: this should always be FullyQualifiedObjectKey
-    pub object_key: Result<FullyQualifiedObjectKey, ObjectKey>,
+    pub object_key: Option<SnapshotImportObjectKey>,
     pub member_id: Option<MemberId>,
     pub checkpoints: Option<Vec<ImportTableCheckpoint>>,
     pub requestor: ImportRequestor,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SnapshotImportObjectKey {
+    FullyQualified(FullyQualifiedObjectKey),
+    Legacy(ObjectKey),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,8 +57,9 @@ pub struct SerializedSnapshotImport {
 impl From<SnapshotImport> for SerializedSnapshotImport {
     fn from(import: SnapshotImport) -> SerializedSnapshotImport {
         let (object_key, fq_object_key) = match import.object_key {
-            Ok(key) => (None, Some(key.into())),
-            Err(key) => (Some(key.into()), None),
+            Some(SnapshotImportObjectKey::FullyQualified(key)) => (None, Some(key.into())),
+            Some(SnapshotImportObjectKey::Legacy(key)) => (Some(key.into()), None),
+            None => (None, None),
         };
         SerializedSnapshotImport {
             state: import.state.into(),
@@ -73,14 +81,16 @@ impl TryFrom<SerializedSnapshotImport> for SnapshotImport {
     type Error = anyhow::Error;
 
     fn try_from(import: SerializedSnapshotImport) -> anyhow::Result<SnapshotImport> {
+        let state: ImportState = import.state.try_into()?;
         let object_key = match (import.object_key, import.fq_object_key) {
-            (None, None) => anyhow::bail!("missing object key"),
-            (None, Some(key)) => Ok(key.into()),
-            (Some(key), None) => Err(key.try_into()?),
+            (None, None) if state.requires_object_key() => anyhow::bail!("missing object key"),
+            (None, None) => None,
+            (None, Some(key)) => Some(SnapshotImportObjectKey::FullyQualified(key.into())),
+            (Some(key), None) => Some(SnapshotImportObjectKey::Legacy(key.try_into()?)),
             (Some(_), Some(_)) => anyhow::bail!("can't have both unqualified and fq object key"),
         };
         Ok(SnapshotImport {
-            state: import.state.try_into()?,
+            state,
             format: import.format.try_into()?,
             mode: import.mode.parse()?,
             component_path: ComponentPath::deserialize(import.component_path.as_deref())?,
@@ -193,6 +203,9 @@ Import│Worker imports       │
  */
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ImportState {
+    Uploading {
+        upload_token: String,
+    },
     Uploaded,
     WaitingForConfirmation {
         info_message: String,
@@ -209,9 +222,24 @@ pub enum ImportState {
     Failed(String),
 }
 
+impl ImportState {
+    fn requires_object_key(&self) -> bool {
+        match self {
+            Self::Uploading { .. } | Self::Failed(_) => false,
+            Self::Uploaded
+            | Self::WaitingForConfirmation { .. }
+            | Self::InProgress { .. }
+            | Self::Completed { .. } => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum SerializedImportState {
+    Uploading {
+        upload_token: String,
+    },
     Uploaded,
     WaitingForConfirmation {
         message_to_confirm: Option<String>,
@@ -233,6 +261,9 @@ pub enum SerializedImportState {
 impl From<ImportState> for SerializedImportState {
     fn from(state: ImportState) -> SerializedImportState {
         match state {
+            ImportState::Uploading { upload_token } => {
+                SerializedImportState::Uploading { upload_token }
+            },
             ImportState::Uploaded => SerializedImportState::Uploaded,
             ImportState::WaitingForConfirmation {
                 info_message,
@@ -267,6 +298,9 @@ impl TryFrom<SerializedImportState> for ImportState {
 
     fn try_from(state: SerializedImportState) -> anyhow::Result<ImportState> {
         match state {
+            SerializedImportState::Uploading { upload_token } => {
+                Ok(ImportState::Uploading { upload_token })
+            },
             SerializedImportState::Uploaded => Ok(ImportState::Uploaded),
             SerializedImportState::WaitingForConfirmation {
                 message_to_confirm,
@@ -377,9 +411,19 @@ impl TryFrom<SerializedImportTableCheckpoint> for ImportTableCheckpoint {
 }
 
 #[derive(
-    Debug, Default, Deserialize, Clone, Copy, Eq, PartialEq, strum::EnumString, strum::Display,
+    Debug,
+    Default,
+    Deserialize,
+    Clone,
+    Copy,
+    Eq,
+    PartialEq,
+    strum::EnumString,
+    strum::Display,
+    ToSchema,
 )]
 #[serde(rename_all = "camelCase")]
+#[schema(default = "requireEmpty")]
 pub enum ImportMode {
     Append,
     Replace,

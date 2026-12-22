@@ -1,10 +1,17 @@
 import { useCurrentTeam } from "api/teams";
 import { useCurrentProject } from "api/projects";
-import { useDeployments, useProvisionDeployment } from "api/deployments";
+import {
+  findDefaultDeployment,
+  isNotAllowedError,
+  useDeployments,
+  useProvisionDefaultDeployment,
+  useRefreshDeployments,
+} from "api/deployments";
 import { useProfile } from "api/profile";
 import { useRouter } from "next/router";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Loading } from "@ui/Loading";
+import { NoPermissionMessage } from "elements/NoPermissionMessage";
 import type { RegionName } from "generatedApi";
 import { ProvisionDeploymentForm } from "./ProvisionDeploymentForm";
 import { ProvisioningLoading } from "./ProvisioningLoading";
@@ -22,29 +29,19 @@ export function ProvisionDeploymentPage({
   const projectURI = `/t/${team?.slug}/${projectSlug}`;
 
   const { deployments } = useDeployments(projectId ?? undefined);
+  const refreshDeployments = useRefreshDeployments(projectId ?? undefined);
   const member = useProfile();
   const defaultRegion = team?.defaultRegion;
-  const provisionDeployment = useProvisionDeployment(projectId ?? 0);
+  const provisionDefaultDeployment = useProvisionDefaultDeployment(
+    projectId ?? undefined,
+    deploymentType,
+  );
 
   const existingDeployment = useMemo(() => {
     if (!deployments) return undefined;
-    if (deploymentType === "prod") {
-      return (
-        deployments.find(
-          (d) =>
-            d.kind === "cloud" && d.deploymentType === "prod" && d.isDefault,
-        ) ?? null
-      );
-    }
-    if (member === undefined) return undefined;
+    if (deploymentType === "dev" && member === undefined) return undefined;
     return (
-      deployments.find(
-        (d) =>
-          d.kind === "cloud" &&
-          d.deploymentType === "dev" &&
-          d.isDefault &&
-          d.creator === member?.id,
-      ) ?? null
+      findDefaultDeployment(deployments, deploymentType, member?.id) ?? null
     );
   }, [deployments, deploymentType, member]);
 
@@ -54,7 +51,11 @@ export function ProvisionDeploymentPage({
     }
   }, [existingDeployment, projectURI, router]);
 
-  // Auto-provision once when a default region is set.
+  const [isCreateDenied, setIsCreateDenied] = useState(false);
+  const [autoProvisionFailed, setAutoProvisionFailed] = useState(false);
+
+  // Auto-provision once when a default region is set. If it fails, fall back
+  // to the form so the member can retry.
   const autoProvisionStarted = useRef(false);
   useEffect(() => {
     if (projectId === null) return;
@@ -65,10 +66,27 @@ export function ProvisionDeploymentPage({
     autoProvisionStarted.current = true;
 
     void (async () => {
-      const { name } = await provisionDeployment({
-        type: deploymentType,
-        region: defaultRegion as RegionName,
-      });
+      // `deployments` can be the snapshot from when the dashboard loaded, so
+      // fetch the list before concluding the deployment doesn't exist yet. If
+      // it does, the effect above redirects to it.
+      const freshDeployments = await refreshDeployments();
+      if (
+        freshDeployments &&
+        findDefaultDeployment(freshDeployments, deploymentType, member?.id)
+      ) {
+        return;
+      }
+      let name: string;
+      try {
+        name = await provisionDefaultDeployment(defaultRegion as RegionName);
+      } catch (error) {
+        if (isNotAllowedError(error)) {
+          setIsCreateDenied(true);
+        } else {
+          setAutoProvisionFailed(true);
+        }
+        return;
+      }
       void router.replace(`${projectURI}/${name}`);
     })();
   }, [
@@ -76,7 +94,9 @@ export function ProvisionDeploymentPage({
     defaultRegion,
     deploymentType,
     projectURI,
-    provisionDeployment,
+    refreshDeployments,
+    provisionDefaultDeployment,
+    member?.id,
     router,
     existingDeployment,
   ]);
@@ -89,7 +109,16 @@ export function ProvisionDeploymentPage({
     return <Loading />;
   }
 
-  if (defaultRegion) {
+  if (isCreateDenied) {
+    return (
+      <NoPermissionMessage
+        message={`You do not have permission to create a ${deploymentType === "prod" ? "production" : "development"} deployment in this project.`}
+        missingPermission="deployment:create"
+      />
+    );
+  }
+
+  if (defaultRegion && !autoProvisionFailed) {
     return <ProvisioningLoading deploymentType={deploymentType} />;
   }
 
@@ -98,6 +127,7 @@ export function ProvisionDeploymentPage({
       projectId={projectId}
       projectURI={projectURI}
       deploymentType={deploymentType}
+      onCreateDenied={() => setIsCreateDenied(true)}
     />
   );
 }

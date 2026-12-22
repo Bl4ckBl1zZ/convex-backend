@@ -17,6 +17,40 @@ export type DeploymentAuditLogEvent = Doc<"_deployment_audit_log"> & {
   };
 };
 
+// A `member_id` or `token_id` of 0 is a legacy id, so these check for
+// null/undefined instead of truthiness.
+export function deploymentAuditLogActor(
+  event: Pick<Doc<"_deployment_audit_log">, "member_id" | "token_id">,
+): "member" | "deployKey" | "convex" {
+  if (event.member_id !== null && event.member_id !== undefined) {
+    return "member";
+  }
+  if (event.token_id !== null && event.token_id !== undefined) {
+    return "deployKey";
+  }
+  return "convex";
+}
+
+// Events made with a token issued to or managed by an OAuth app record its
+// client ID. Otherwise, a member event without a token comes from a dashboard
+// session, and one with a token used a personal or team access token.
+export function deploymentAuditLogSource(
+  event: Pick<
+    Doc<"_deployment_audit_log">,
+    "member_id" | "token_id" | "app_client_id"
+  >,
+): string | undefined {
+  if (event.app_client_id !== null && event.app_client_id !== undefined) {
+    return "OAuth App";
+  }
+  if (deploymentAuditLogActor(event) !== "member") {
+    return undefined;
+  }
+  return event.token_id === null || event.token_id === undefined
+    ? "Dashboard"
+    : "Platform API";
+}
+
 function getMemberName(
   auditLogEvent: Doc<"_deployment_audit_log">,
   teamMembers: { id: number; name?: string | null; email?: string }[],

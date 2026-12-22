@@ -2,6 +2,7 @@ import { NextApiRequest, NextApiResponse } from "next";
 import {
   loadSealedSessionFromRequest,
   deleteSessionCookie,
+  createAfterLoginCookie,
 } from "server/workos";
 import { safeReturnTo } from "lib/returnTo";
 
@@ -14,13 +15,17 @@ export default async function handler(
   }
 
   const returnTo = safeReturnTo(req.query.returnTo, "/login");
+  const afterLogin = safeReturnTo(req.query.afterLogin, "");
 
   const sessionDeleted = req.query.sessionDeleted === "true";
 
   try {
     const session = loadSealedSessionFromRequest(req);
 
-    res.setHeader("Set-Cookie", deleteSessionCookie());
+    res.setHeader("Set-Cookie", [
+      ...deleteSessionCookie(),
+      ...(afterLogin ? [createAfterLoginCookie(afterLogin)] : []),
+    ]);
 
     if (!session || sessionDeleted) {
       return res.redirect(returnTo);
@@ -29,7 +34,7 @@ export default async function handler(
     const logoutUrl = await session.getLogoutUrl({
       returnTo: `${
         process.env.WORKOS_REDIRECT_URI ||
-        `https://${process.env.WORKOS_REDIRECT_URI_OVERRIDE}`
+        `https://${process.env.VERCEL_BRANCH_URL}`
       }/login`,
     });
 
