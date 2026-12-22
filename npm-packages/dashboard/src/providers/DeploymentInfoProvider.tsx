@@ -34,6 +34,8 @@ import { useCurrentUsageBanner } from "components/header/UsageBanner";
 import { useIsDeploymentPaused } from "hooks/useIsDeploymentPaused";
 import { CloudImport } from "elements/BackupIdentifier";
 import { TeamMemberLink } from "elements/TeamMemberLink";
+import { TeamMemberAvatar } from "elements/TeamMemberAvatar";
+import { CurrentDeploymentDeployKeyLink } from "elements/DeployKeyLink";
 import { useLogDeploymentEvent } from "hooks/deploymentApi";
 import { useAccessToken } from "hooks/useServerSideData";
 import { Fallback } from "pages/500";
@@ -331,6 +333,8 @@ export function DeploymentInfoProvider({
         },
         Link,
         TeamMemberLink,
+        TeamMemberAvatar,
+        DeployKeyLink: CurrentDeploymentDeployKeyLink,
         CloudImport,
         ErrorBoundary: DeploymentErrorBoundary,
         DisconnectOverlay: CloudDashboardDisconnectOverlay,

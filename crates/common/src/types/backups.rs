@@ -14,50 +14,75 @@ use serde::{
 };
 use utoipa::ToSchema;
 
-/// A cloud backup. All times are milliseconds since the Unix epoch.
+/// A backup. All times are milliseconds since the Unix epoch.
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum Backup {
-    #[serde(rename_all = "camelCase")]
-    Requested {
-        #[serde(flatten)]
-        base: BackupBase,
-        expiration_time: i64,
-    },
-    #[serde(rename_all = "camelCase")]
-    InProgress {
-        #[serde(flatten)]
-        base: BackupBase,
-        start_time: i64,
-        expiration_time: i64,
-        #[schema(required = true)]
-        progress_message: Option<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    Complete {
-        #[serde(flatten)]
-        base: BackupBase,
-        start_time: i64,
-        completed_time: i64,
-        expiration_time: i64,
-        /// Size in bytes. Legacy backups with no stored size report zero.
-        size_bytes: u64,
-    },
-    #[serde(rename_all = "camelCase")]
-    Failed {
-        #[serde(flatten)]
-        base: BackupBase,
-        start_time: i64,
-        failed_time: i64,
-    },
-    #[serde(rename_all = "camelCase")]
-    Canceled {
-        #[serde(flatten)]
-        base: BackupBase,
-        #[schema(required = true)]
-        start_time: Option<i64>,
-        canceled_time: i64,
-    },
+    /// Backup is queued and can be canceled.
+    #[schema(title = "requested")]
+    Requested(RequestedBackup),
+    /// Convex is creating the backup, which can be canceled.
+    #[schema(title = "inProgress")]
+    InProgress(InProgressBackup),
+    /// Backup is ready to download or restore until `expirationTime`.
+    #[schema(title = "complete")]
+    Complete(CompleteBackup),
+    /// Backup failed and stays visible for 30 days after `failedTime`.
+    #[schema(title = "failed")]
+    Failed(FailedBackup),
+    /// Backup was canceled and stays visible for 30 days after `canceledTime`.
+    #[schema(title = "canceled")]
+    Canceled(CanceledBackup),
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedBackup {
+    #[serde(flatten)]
+    pub base: BackupBase,
+    pub expiration_time: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InProgressBackup {
+    #[serde(flatten)]
+    pub base: BackupBase,
+    pub start_time: i64,
+    pub expiration_time: i64,
+    #[schema(required = true)]
+    pub progress_message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteBackup {
+    #[serde(flatten)]
+    pub base: BackupBase,
+    pub start_time: i64,
+    pub completed_time: i64,
+    pub expiration_time: i64,
+    /// Size in bytes. Legacy backups with no stored size report zero.
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedBackup {
+    #[serde(flatten)]
+    pub base: BackupBase,
+    pub start_time: i64,
+    pub failed_time: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CanceledBackup {
+    #[serde(flatten)]
+    pub base: BackupBase,
+    #[schema(required = true)]
+    pub start_time: Option<i64>,
+    pub canceled_time: i64,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -245,11 +270,12 @@ pub struct PublishedBackupSchedule {
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "frequency", rename_all = "lowercase")]
 enum BackupScheduleRecurrence {
+    #[schema(title = "daily")]
     Daily {},
+    #[schema(title = "weekly")]
     #[serde(rename_all = "camelCase")]
     Weekly {
         /// Day of the week in UTC.
-        #[schema(inline)]
         day_of_week: BackupScheduleDay,
     },
 }

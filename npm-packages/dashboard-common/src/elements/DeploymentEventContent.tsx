@@ -6,7 +6,7 @@ import {
   PlusIcon,
   UpdateIcon,
 } from "@radix-ui/react-icons";
-import { useContext, useMemo } from "react";
+import { ReactNode, useContext, useMemo } from "react";
 import { Infer } from "convex/values";
 import {
   Disclosure,
@@ -30,16 +30,20 @@ import {
   type UsageLimitType,
 } from "@common/features/settings/components/UsageLimits";
 import { SchemaJson, displaySchema } from "@common/lib/format";
-import { DeploymentAuditLogEvent } from "@common/lib/useDeploymentAuditLog";
+import {
+  DeploymentAuditLogEvent,
+  deploymentAuditLogActor,
+  deploymentAuditLogSource,
+} from "@common/lib/useDeploymentAuditLog";
 import { DeploymentInfoContext } from "@common/lib/deploymentContext";
-import { TimestampDistance } from "@common/elements/TimestampDistance";
+import { AuditLogEntry } from "@common/elements/AuditLogEntry";
+import { DeployKeyAvatar } from "@common/elements/DeployKeyAvatar";
 import { Button } from "@ui/Button";
-import { ReadonlyCodeDiff } from "@common/elements/ReadonlyCode";
+import { ReadonlyCode, ReadonlyCodeDiff } from "@common/elements/ReadonlyCode";
 import { NentNameOption } from "@common/elements/NentSwitcher";
 import { NENT_APP_PLACEHOLDER } from "@common/lib/useNents";
 import { Tooltip } from "@ui/Tooltip";
 import { CopyButton } from "@common/elements/CopyButton";
-import { cn } from "@ui/cn";
 
 function useSchemaCode(schema: null | string): string {
   return useMemo(() => {
@@ -69,7 +73,7 @@ export function DeploymentEventContent({
   event: DeploymentAuditLogEvent;
   inPanel?: boolean;
 }) {
-  const { TeamMemberLink } = useContext(DeploymentInfoContext);
+  const { TeamMemberAvatar, isSelfHosted } = useContext(DeploymentInfoContext);
   // Usage limit breaches and the resulting deployment state changes aren't
   // attributable to a member, so the action text reads as a standalone
   // sentence rather than "<actor> did X".
@@ -191,24 +195,84 @@ export function DeploymentEventContent({
       body = null;
   }
 
-  return (
-    <div className="flex flex-col gap-2 text-sm">
-      <div className="flex items-center justify-between">
-        <span className={cn(!inPanel && "leading-6")}>
-          {hasActor && (
-            <>
-              <TeamMemberLink
-                memberId={Number(event.member_id)}
-                name={event.memberName}
-              />{" "}
-            </>
-          )}
-          <ActionText event={event} />
-        </span>
-        {!inPanel && <TimestampDistance date={new Date(event._creationTime)} />}
+  const summary = (
+    <>
+      {hasActor && (
+        <>
+          <DeploymentEventActor event={event} />{" "}
+        </>
+      )}
+      <ActionText event={event} />
+    </>
+  );
+  const details = body && (
+    <div className="rounded-md border px-3 py-2.5 text-sm">{body}</div>
+  );
+
+  if (inPanel) {
+    return (
+      <div className="flex flex-col gap-2 text-sm">
+        <span>{summary}</span>
+        {details}
       </div>
-      {body && <div className="ml-4 rounded-md border px-3 py-2.5">{body}</div>}
-    </div>
+    );
+  }
+
+  const actor = deploymentAuditLogActor(event);
+  let leading: ReactNode = null;
+  if (isSelfHosted) {
+    leading = undefined;
+  } else if (hasActor && actor === "deployKey") {
+    leading = <DeployKeyAvatar />;
+  } else if (hasActor && TeamMemberAvatar) {
+    leading = (
+      <TeamMemberAvatar
+        memberId={actor === "member" ? Number(event.member_id) : null}
+        name={event.memberName}
+      />
+    );
+  }
+  const { memberName: _memberName, ...rawEvent } = event;
+  return (
+    <AuditLogEntry
+      time={event._creationTime}
+      leading={leading}
+      source={deploymentAuditLogSource(event)}
+      summary={summary}
+      details={
+        <div className="flex flex-col gap-2">
+          {details}
+          <ReadonlyCode
+            height={{ type: "content" }}
+            disableLineNumbers
+            code={JSON.stringify(
+              rawEvent,
+              (_key, value) =>
+                typeof value === "bigint" ? Number(value) : value,
+              2,
+            )}
+            path={event._id}
+          />
+        </div>
+      }
+    />
+  );
+}
+
+export function DeploymentEventActor({
+  event,
+}: {
+  event: DeploymentAuditLogEvent;
+}) {
+  const { TeamMemberLink, DeployKeyLink } = useContext(DeploymentInfoContext);
+  if (deploymentAuditLogActor(event) === "deployKey") {
+    return <DeployKeyLink tokenId={Number(event.token_id)} />;
+  }
+  return (
+    <TeamMemberLink
+      memberId={Number(event.member_id)}
+      name={event.memberName}
+    />
   );
 }
 

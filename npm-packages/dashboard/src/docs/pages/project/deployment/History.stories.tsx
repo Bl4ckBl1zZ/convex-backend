@@ -11,6 +11,7 @@ import { GenericId } from "convex/values";
 import { fn } from "storybook/test";
 import { HistoryView } from "@common/features/history/components/HistoryView";
 import { TeamMemberLink } from "elements/TeamMemberLink";
+import { TeamMemberAvatar } from "elements/TeamMemberAvatar";
 
 // Fixed "now" so timestamps are stable.
 const NOW = new Date("2026-03-10T14:25:00Z").getTime();
@@ -75,7 +76,7 @@ const mockEvents = [
   },
   {
     _id: "a004" as GenericId<"_deployment_audit_log">,
-    _creationTime: now - 24 * 60 * 60 * 1000,
+    _creationTime: now - 26 * 60 * 60 * 1000,
     action: "delete_environment_variable" as const,
     member_id: BigInt(2),
     token_id: BigInt(1),
@@ -84,7 +85,7 @@ const mockEvents = [
   },
   {
     _id: "a005" as GenericId<"_deployment_audit_log">,
-    _creationTime: now - 6 * 60 * 60 * 1000,
+    _creationTime: now - 27 * 60 * 60 * 1000,
     action: "create_usage_limit" as const,
     member_id: BigInt(1),
     token_id: BigInt(1),
@@ -103,7 +104,7 @@ const mockEvents = [
   },
   {
     _id: "a006" as GenericId<"_deployment_audit_log">,
-    _creationTime: now - 8 * 60 * 60 * 1000,
+    _creationTime: now - 29 * 60 * 60 * 1000,
     action: "update_usage_limit" as const,
     member_id: BigInt(2),
     token_id: BigInt(1),
@@ -129,8 +130,17 @@ const mockEvents = [
     },
   },
   {
+    _id: "a009" as GenericId<"_deployment_audit_log">,
+    _creationTime: now - 51 * 60 * 60 * 1000,
+    action: "change_system_stop_state" as const,
+    member_id: null,
+    token_id: null,
+    app_client_id: null,
+    metadata: { old_state: "disabled" as const, new_state: "none" as const },
+  },
+  {
     _id: "a007" as GenericId<"_deployment_audit_log">,
-    _creationTime: now - 10 * 60 * 60 * 1000,
+    _creationTime: now - 52 * 60 * 60 * 1000,
     action: "usage_limit_exceeded" as const,
     member_id: null,
     token_id: null,
@@ -149,7 +159,7 @@ const mockEvents = [
   },
   {
     _id: "a008" as GenericId<"_deployment_audit_log">,
-    _creationTime: now - 12 * 60 * 60 * 1000,
+    _creationTime: now - 5 * 24 * 60 * 60 * 1000,
     action: "delete_usage_limit" as const,
     member_id: BigInt(1),
     token_id: BigInt(1),
@@ -241,18 +251,19 @@ const meta = {
             useLogDeploymentEvent: () => fn(),
             useTeamEntitlements: () => ({ auditLogRetentionDays: 90 }),
             TeamMemberLink,
+            TeamMemberAvatar,
             useTeamMembers: () => [
               {
                 id: 1,
-                name: "Nicolas Ettlin",
-                email: "nicolas@acme.dev",
+                name: "Pat Example",
+                email: "pat@acme.dev",
                 role: "admin",
                 customRoles: [],
               },
               {
                 id: 2,
-                name: "Ari Trakh",
-                email: "ari@acme.dev",
+                name: "Sam Sample",
+                email: "sam@acme.dev",
                 role: "admin",
                 customRoles: [],
               },

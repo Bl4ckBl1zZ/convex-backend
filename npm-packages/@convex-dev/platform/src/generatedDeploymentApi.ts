@@ -539,14 +539,67 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Create an import job
-         * @description Send multipart form data to upload a whole file in one request. The entire
-         *     multipart request body is limited to 64 MiB by default. For larger files,
-         *     create the job with JSON and upload the file in parts.
+         * Create import
+         * @description Create an import job and get its `importId` to use in the rest of the flow.
+         *     Upload the file in one request or in parts.
          *
-         *     By default, an import job more than 7 days old is marked failed if it is
-         *     still uploading, awaiting confirmation, or starting preparation or
-         *     execution.
+         *     ## Upload the file
+         *
+         *     - **Single request.** Send `multipart/form-data` with the import options as
+         *       text fields and the `file` field last. The whole request, including the
+         *       form fields, is limited to 64 MiB by default. The job starts in
+         *       `preparing`.
+         *     - **Upload in parts.** For larger files, send the import options as
+         *       `application/json`. The job starts in `uploading`.
+         *       1. [Upload each part](/deployment-api/upload-import-part) as raw bytes
+         *          with `PUT /api/v1/imports/{id}/parts/{number}`. Number the parts
+         *          consecutively from 1, up to 10,000. Each part can be up to 64 MiB, and
+         *          every part except the last must be at least 5 MiB. Retrying a part
+         *          number replaces any bytes already uploaded for that number.
+         *       2. [Complete the upload](/deployment-api/complete-import-upload) with
+         *          `POST /api/v1/imports/{id}/complete_upload`. Send the part count
+         *          (`partCount`) and combined size in bytes (`totalBytes`) as JSON to move
+         *          the job to `preparing`.
+         *
+         *     ## Review and run the import
+         *
+         *     1. Poll [`GET /api/v1/imports/{id}`](/deployment-api/get-import). When the
+         *        state reaches `awaiting_confirmation`, review the `plan` for the number
+         *        of documents to add and delete in each table.
+         *     2. Use `POST /api/v1/imports/{id}/confirm` to [confirm the
+         *        import](/deployment-api/confirm-import-job) and move it to `running`.
+         *        Keep polling until the job reaches `completed` or `failed`.
+         *
+         *     To abandon the job, [cancel it](/deployment-api/cancel-import-job) with
+         *     `POST /api/v1/imports/{id}/cancel`. A canceled job reports `failed`.
+         *     By default, a job older than 7 days fails if it is still uploading,
+         *     awaiting confirmation, or about to begin preparation or execution.
+         *
+         *     ## Import options
+         *
+         *     Set the required `format` field to match your file.
+         *
+         *     - `csv` for a single table from a CSV file with a header.
+         *     - `jsonLines` for a single table from a file with one JSON object per line.
+         *     - `zip` for a Convex backup or export ZIP, which can include multiple tables
+         *       and files.
+         *
+         *     See the Data Import guide for [single-table file
+         *     formats](/database/import-export/import#single-table-import) and [backup ZIP
+         *     files](/database/import-export/import#restore-data-from-a-backup-zip-file).
+         *
+         *     Set `tableName` for `csv` and `jsonLines`. Omit it for `zip`, which
+         *     supplies the table names. Set `componentPath` to target a component.
+         *     Omit it to import into the root app.
+         *
+         *     Use `mode` to choose how the import handles existing data.
+         *
+         *     - `requireEmpty` (default) fails if a target table already contains
+         *       documents.
+         *     - `append` adds documents to the target tables and keeps existing documents.
+         *     - `replace` replaces the contents of the target tables.
+         *     - `replaceAll` replaces the contents of the target tables and removes
+         *       documents from all other user tables in the deployment.
          */
         post: operations["create_import"];
         delete?: never;
@@ -564,9 +617,17 @@ export interface paths {
         };
         get?: never;
         /**
-         * Upload or replace a part of an import
-         * @description Different part numbers can upload in parallel. Wait for the response before
-         *     sending another request for the same part number.
+         * Upload import part
+         * @description Send one chunk of the import file as raw bytes (`application/octet-stream`).
+         *     Number the parts consecutively from 1 in file order, up to 10,000. You can
+         *     send different part numbers in any order or in parallel. Each part can be
+         *     up to 64 MiB, and every part except the last must be at least 5 MiB.
+         *
+         *     If a part upload fails or times out, retry with the same part number and
+         *     bytes. Uploading a part number again replaces any bytes already uploaded
+         *     for that number.
+         *
+         *     Once the upload is complete, further part uploads return `409 Conflict`.
          */
         put: operations["upload_import_part"];
         post?: never;
@@ -586,8 +647,9 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Complete an import upload and start preparation
-         * @description Upload exactly parts 1 through `partCount` before completing. Each part
+         * Complete import upload
+         * @description Complete the upload to start preparing the import.
+         *     Upload exactly parts 1 through `partCount` before completing. Each part
          *     may be up to 64 MiB, and every part except the last must be at least 5 MiB.
          */
         post: operations["complete_import_upload"];
@@ -604,7 +666,16 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get an import job */
+        /**
+         * Get import
+         * @description Poll `state` from `uploading` (for uploads in parts) through `preparing`,
+         *     `awaiting_confirmation`, and `running`. In `awaiting_confirmation`,
+         *     `plan`, when present, counts existing documents and planned additions and
+         *     deletions per table. While `running`, see `progress.message`.
+         *     Stop polling at `completed` (`result.documentsWritten`) or `failed`
+         *     (`error.message`). Canceled and expired jobs return `200` with state
+         *     `failed`. An unknown ID returns `404`.
+         */
         get: operations["get_import"];
         put?: never;
         post?: never;
@@ -623,7 +694,14 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Confirm an import job */
+        /**
+         * Confirm import
+         * @description Call this in `awaiting_confirmation` after reviewing the import plan.
+         *     Confirmation starts the import without waiting for it to finish. Keep
+         *     polling [Get import](/deployment-api/get-import) for the result.
+         *     Retrying returns `200` if the job is already `running` or `completed`.
+         *     An `uploading`, `preparing`, or `failed` job returns `409`.
+         */
         post: operations["confirm_import_job"];
         delete?: never;
         options?: never;
@@ -640,7 +718,16 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Cancel an import job */
+        /**
+         * Cancel import
+         * @description Cancel an unfinished import. [Get import](/deployment-api/get-import)
+         *     then reports `failed` with the message `Import canceled`.
+         *     Documents already added by `append` stay in existing tables, and writes
+         *     can continue after cancellation. Other modes make imported documents
+         *     visible only on completion.
+         *     Canceling an already `failed` job returns `200` and keeps its error.
+         *     A `completed` job returns `409`.
+         */
         post: operations["cancel_import_job"];
         delete?: never;
         options?: never;
@@ -656,9 +743,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List cloud backups
+         * List backups
          * @description Backups are returned newest first. Completed backups are visible until
-         *     they expire. Failed and canceled backups are visible for 30 days by default.
+         *     they expire. Failed and canceled backups are visible for 30 days.
+         *     Requires `deployment:backups:view`.
          */
         get: operations["list_backups"];
         put?: never;
@@ -676,8 +764,95 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get a cloud backup */
+        /**
+         * Get backup
+         * @description Requires `deployment:backups:view`.
+         */
         get: operations["get_backup"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete backup
+         * @description Only completed backups can be deleted.
+         *     Requires `deployment:backups:delete`.
+         */
+        delete: operations["delete_backup"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backups/request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Request backup
+         * @description Save `id` from the `requested` response and poll
+         *     [Get backup](/deployment-api/get-backup) or
+         *     [List backups](/deployment-api/list-backups).
+         *
+         *     - `requested` → `inProgress` when Convex starts creating the backup.
+         *     - `requested` or `inProgress` → `failed` if included file storage exceeds
+         *       the export limit, or → `canceled` via [Cancel
+         *       backup](/deployment-api/cancel-backup).
+         *     - `inProgress` → `complete` when the ZIP is ready.
+         *       [Download](/deployment-api/download-backup) or
+         *       [restore](/deployment-api/restore-backup) before `expirationTime`, or
+         *       [delete](/deployment-api/delete-backup) to expire it early.
+         *
+         *     Get and List hide completed backups at `expirationTime` and failed or
+         *     canceled backups 30 days after they end.
+         *     [Scheduled backups](/deployment-api/set-backup-schedule) follow the same
+         *     flow.
+         *
+         *     Requires `deployment:backups:create`.
+         */
+        post: operations["request_backup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backups/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel backup
+         * @description Requires `deployment:backups:delete`.
+         */
+        post: operations["cancel_backup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/backups/{id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download backup
+         * @description Streams the ZIP file for a completed, unexpired backup. Requires
+         *     `deployment:backups:download`.
+         */
+        get: operations["download_backup"];
         put?: never;
         post?: never;
         delete?: never;
@@ -694,21 +869,21 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get the deployment's backup schedule
+         * Get backup schedule
          * @description Returns null when no schedule is configured.
          *     Requires `deployment:backups:view`.
          */
         get: operations["get_backup_schedule"];
         /**
-         * Set the deployment's backup schedule
+         * Set backup schedule
          * @description Creates or replaces the deployment's single schedule. Requires
-         *     `deployment:backups:configurePeriodic`.
+         *     `deployment:backups:configureSchedule`.
          */
         put: operations["set_backup_schedule"];
         post?: never;
         /**
-         * Disable the deployment's backup schedule
-         * @description Requires `deployment:backups:disablePeriodic`.
+         * Disable backup schedule
+         * @description Requires `deployment:backups:disableSchedule`.
          */
         delete: operations["delete_backup_schedule"];
         options?: never;
@@ -726,7 +901,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start restoring a backup
+         * Restore backup
          * @description Creates an import that replaces all tables once confirmed through the import
          *     API. Requires the `deployment:backups:import` permission.
          */
@@ -983,51 +1158,20 @@ export interface components {
              *     all topics, including ones added in the future. */
             topics?: components["schemas"]["LogTopic"][] | null;
         };
-        /** @description A cloud backup. All times are milliseconds since the Unix epoch. */
-        Backup: (components["schemas"]["BackupBase"] & {
-            /** Format: int64 */
-            expirationTime: number;
-        } & {
+        /** @description A backup. All times are milliseconds since the Unix epoch. */
+        Backup: (components["schemas"]["RequestedBackup"] & {
             /** @enum {string} */
             state: "requested";
-        }) | (components["schemas"]["BackupBase"] & {
-            /** Format: int64 */
-            startTime: number;
-            /** Format: int64 */
-            expirationTime: number;
-            progressMessage: string | null;
-        } & {
+        }) | (components["schemas"]["InProgressBackup"] & {
             /** @enum {string} */
             state: "inProgress";
-        }) | (components["schemas"]["BackupBase"] & {
-            /** Format: int64 */
-            startTime: number;
-            /** Format: int64 */
-            completedTime: number;
-            /** Format: int64 */
-            expirationTime: number;
-            /**
-             * Format: int64
-             * @description Size in bytes. Legacy backups with no stored size report zero.
-             */
-            sizeBytes: number;
-        } & {
+        }) | (components["schemas"]["CompleteBackup"] & {
             /** @enum {string} */
             state: "complete";
-        }) | (components["schemas"]["BackupBase"] & {
-            /** Format: int64 */
-            startTime: number;
-            /** Format: int64 */
-            failedTime: number;
-        } & {
+        }) | (components["schemas"]["FailedBackup"] & {
             /** @enum {string} */
             state: "failed";
-        }) | (components["schemas"]["BackupBase"] & {
-            /** Format: int64 */
-            startTime: number | null;
-            /** Format: int64 */
-            canceledTime: number;
-        } & {
+        }) | (components["schemas"]["CanceledBackup"] & {
             /** @enum {string} */
             state: "canceled";
         });
@@ -1043,7 +1187,7 @@ export interface components {
             frequency: "daily";
         } | {
             /** @description Day of the week in UTC. */
-            dayOfWeek: "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday";
+            dayOfWeek: components["schemas"]["BackupScheduleDay"];
             /** @enum {string} */
             frequency: "weekly";
         }) & {
@@ -1071,11 +1215,32 @@ export interface components {
              */
             nextRun: number;
         };
+        /** @enum {string} */
+        BackupScheduleDay: "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday";
+        CanceledBackup: components["schemas"]["BackupBase"] & {
+            /** Format: int64 */
+            startTime: number | null;
+            /** Format: int64 */
+            canceledTime: number;
+        };
         /**
          * @description Whether the column is exported.
          * @enum {string}
          */
         ColumnSelection: "excluded" | "included";
+        CompleteBackup: components["schemas"]["BackupBase"] & {
+            /** Format: int64 */
+            startTime: number;
+            /** Format: int64 */
+            completedTime: number;
+            /** Format: int64 */
+            expirationTime: number;
+            /**
+             * Format: int64
+             * @description Size in bytes. Legacy backups with no stored size report zero.
+             */
+            sizeBytes: number;
+        };
         ComponentSelection: ({
             /** @description Whether tables not explicitly listed are exported */
             _other: components["schemas"]["InclusionDefault"];
@@ -1431,6 +1596,12 @@ export interface components {
          * @enum {string}
          */
         ExcludedTag: "excluded";
+        FailedBackup: components["schemas"]["BackupBase"] & {
+            /** Format: int64 */
+            startTime: number;
+            /** Format: int64 */
+            failedTime: number;
+        };
         GetCanonicalUrlsResponse: {
             convexCloudUrl: string;
             convexSiteUrl: string;
@@ -1447,8 +1618,9 @@ export interface components {
             message: string;
         };
         /** @enum {string} */
-        ImportFormatArg: "csv" | "jsonLines" | "jsonArray" | "zip";
+        ImportFormatArg: "csv" | "jsonLines" | "zip";
         ImportJob: components["schemas"]["ImportJobState"] & {
+            /** @description Import job ID. */
             importId: string;
             /** Format: date-time */
             createdAt: string;
@@ -1497,6 +1669,13 @@ export interface components {
         ImportResult: {
             /** Format: int64 */
             documentsWritten: number;
+        };
+        InProgressBackup: components["schemas"]["BackupBase"] & {
+            /** Format: int64 */
+            startTime: number;
+            /** Format: int64 */
+            expirationTime: number;
+            progressMessage: string | null;
         };
         /** @enum {string} */
         InclusionDefault: "excluded" | "included";
@@ -1627,6 +1806,10 @@ export interface components {
         ProjectId: number;
         /** @enum {string} */
         RequestDestination: "convexCloud" | "convexSite";
+        RequestedBackup: components["schemas"]["BackupBase"] & {
+            /** Format: int64 */
+            expirationTime: number;
+        };
         RestoreBackupRequest: {
             /** @description The ID of a completed, unexpired backup. */
             backupId: string;
@@ -1917,7 +2100,10 @@ export type AxiomLogStreamConfig = components['schemas']['AxiomLogStreamConfig']
 export type Backup = components['schemas']['Backup'];
 export type BackupBase = components['schemas']['BackupBase'];
 export type BackupSchedule = components['schemas']['BackupSchedule'];
+export type BackupScheduleDay = components['schemas']['BackupScheduleDay'];
+export type CanceledBackup = components['schemas']['CanceledBackup'];
 export type ColumnSelection = components['schemas']['ColumnSelection'];
+export type CompleteBackup = components['schemas']['CompleteBackup'];
 export type ComponentSelection = components['schemas']['ComponentSelection'];
 export type CreateAxiomLogStreamArgs = components['schemas']['CreateAxiomLogStreamArgs'];
 export type CreateDatadogLogStreamArgs = components['schemas']['CreateDatadogLogStreamArgs'];
@@ -1947,6 +2133,7 @@ export type EnvVarChangeRequest = components['schemas']['EnvVarChangeRequest'];
 export type EnvVarResponse = components['schemas']['EnvVarResponse'];
 export type EnvVarStateResponse = components['schemas']['EnvVarStateResponse'];
 export type ExcludedTag = components['schemas']['ExcludedTag'];
+export type FailedBackup = components['schemas']['FailedBackup'];
 export type GetCanonicalUrlsResponse = components['schemas']['GetCanonicalUrlsResponse'];
 export type GetCurrentUsageResponse = components['schemas']['GetCurrentUsageResponse'];
 export type ImportError = components['schemas']['ImportError'];
@@ -1957,6 +2144,7 @@ export type ImportPlan = components['schemas']['ImportPlan'];
 export type ImportPlanTable = components['schemas']['ImportPlanTable'];
 export type ImportProgress = components['schemas']['ImportProgress'];
 export type ImportResult = components['schemas']['ImportResult'];
+export type InProgressBackup = components['schemas']['InProgressBackup'];
 export type InclusionDefault = components['schemas']['InclusionDefault'];
 export type ListActiveSyncsResponse = components['schemas']['ListActiveSyncsResponse'];
 export type ListAllEnvVarsResponse = components['schemas']['ListAllEnvVarsResponse'];
@@ -1976,6 +2164,7 @@ export type PostHogErrorTrackingLogStreamConfig = components['schemas']['PostHog
 export type PostHogLogsLogStreamConfig = components['schemas']['PostHogLogsLogStreamConfig'];
 export type ProjectId = components['schemas']['ProjectId'];
 export type RequestDestination = components['schemas']['RequestDestination'];
+export type RequestedBackup = components['schemas']['RequestedBackup'];
 export type RestoreBackupRequest = components['schemas']['RestoreBackupRequest'];
 export type RestoreBackupResponse = components['schemas']['RestoreBackupResponse'];
 export type RotateLogStreamSecretResponse = components['schemas']['RotateLogStreamSecretResponse'];
@@ -2590,9 +2779,9 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    /** @description Required for CSV and JSON imports. Omit for ZIP imports. */
+                    /** @description Required for CSV and JSONLines imports. Omit for ZIP imports. */
                     tableName?: string | null;
-                    /** @description Defaults to the root app. */
+                    /** @description Target component path. Defaults to the root app. */
                     componentPath?: string | null;
                     format: components["schemas"]["ImportFormatArg"];
                     /**
@@ -2608,9 +2797,9 @@ export interface operations {
                      * @enum {string}
                      */
                     mode?: "append" | "replace" | "replaceAll" | "requireEmpty";
-                    /** @description Required for CSV and JSON imports. Omit for ZIP imports. */
+                    /** @description Required for CSV and JSONLines imports. Omit for ZIP imports. */
                     tableName?: string;
-                    /** @description Defaults to the root app. */
+                    /** @description Target component path. Defaults to the root app. */
                     componentPath?: string;
                     /**
                      * Format: binary
@@ -2621,12 +2810,14 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Import job created */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": {
+                        /** @description Import job ID. */
                         importId: string;
                     };
                 };
@@ -2673,6 +2864,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Part stored */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2782,6 +2974,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Current import job state */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2818,6 +3011,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Import confirmed or already started */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2859,6 +3053,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Import canceled or already failed */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2969,6 +3164,177 @@ export interface operations {
             };
         };
     };
+    delete_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Backup deleted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid backup ID or backup is not complete */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Backup not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    request_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": null | {
+                    /**
+                     * @description Whether to include file storage. Defaults to `true` when omitted.
+                     * @default true
+                     */
+                    includeStorage?: boolean;
+                };
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Backup"];
+                };
+            };
+            /** @description BadJsonBody, ExportInProgress, MaxCloudBackupsReached, or ExportFileStorageTooLarge */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied or backup entitlement unavailable */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    cancel_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Backup canceled */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid backup ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Backup not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    download_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Backup ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Backup ZIP */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": Blob | BufferSource;
+                };
+            };
+            /** @description Invalid backup ID, backup is not complete, or backup has expired */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Backup not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_backup_schedule: {
         parameters: {
             query?: never;
@@ -3009,7 +3375,7 @@ export interface operations {
                     frequency: "daily";
                 } | {
                     /** @description Day of the week in UTC. */
-                    dayOfWeek: "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday";
+                    dayOfWeek: components["schemas"]["BackupScheduleDay"];
                     /** @enum {string} */
                     frequency: "weekly";
                 }) & {

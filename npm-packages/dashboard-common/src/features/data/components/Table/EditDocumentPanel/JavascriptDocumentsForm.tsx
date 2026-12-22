@@ -1,5 +1,5 @@
 import { GenericDocument } from "convex/server";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { ValidatorJSON, Value } from "convex/values";
 import isPlainObject from "lodash/isPlainObject";
@@ -42,6 +42,9 @@ export function JavascriptDocumentsForm({
     mode === "addDocuments" ? documents : documents[0],
   );
   const randomNumberRef = useRef<number>(Math.random());
+  const [submitErrorMessage, setSubmitErrorMessage] = useState<
+    string | undefined
+  >(undefined);
 
   const onChange = useCallback(
     (newValue?: Value) => {
@@ -55,6 +58,7 @@ export function JavascriptDocumentsForm({
               ) as Value)
             : newValue;
       setValue(valueWithoutUndefined);
+      setSubmitErrorMessage(undefined);
       if (isDocument(valueWithoutUndefined, mode === "addDocuments")) {
         setDocuments(
           Array.isArray(valueWithoutUndefined)
@@ -78,14 +82,7 @@ export function JavascriptDocumentsForm({
         : "Please enter a document to continue.";
   }
   const [isSaving, setIsSaving] = useState(false);
-  const [submitErrorMessage, setSubmitErrorMessage] = useState<
-    string | undefined
-  >(undefined);
   const validationMessage = validationError ?? submitErrorMessage;
-
-  useEffect(() => {
-    setSubmitErrorMessage(undefined);
-  }, [validationError, documents]);
 
   const disabled =
     validationError !== undefined ||
@@ -126,7 +123,7 @@ export function JavascriptDocumentsForm({
           mode={mode}
         />
       </div>
-      <div className="flex max-h-40 w-full grow bg-background-secondary px-4 py-2 sm:px-6">
+      <div className="flex max-h-40 w-full shrink-0 bg-background-secondary px-4 py-2 sm:px-6">
         <div className="float-right flex w-full grow items-center justify-end gap-4 whitespace-pre-line">
           {validationMessage && (
             <p
