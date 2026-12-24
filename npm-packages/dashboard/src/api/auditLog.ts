@@ -3,11 +3,14 @@ import { createInfiniteHook } from "swr-openapi";
 import {
   AuditLogEventResponse,
   ListAuditLogEventsResponse,
+  operations,
 } from "@convex-dev/platform/managementApi";
 import { managementApiClient } from "api/api";
 import { useAuthHeader } from "hooks/fetching";
 
-export type AuditLogAction = AuditLogEventResponse["action"];
+export type AuditLogAction = NonNullable<
+  operations["list audit log events"]["parameters"]["query"]["action"]
+>;
 
 const useInfinite = createInfiniteHook(managementApiClient, "management-api");
 

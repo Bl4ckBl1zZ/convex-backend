@@ -569,6 +569,8 @@ function EntryAction({
           from the backup <BackupIdentifier backup={metadata.current?.backup} />
         </span>
       );
+    case "deployment:backups:configureSchedule":
+    case "deployment:backups:disableSchedule":
     case "deployment:backups:configurePeriodic":
     case "deployment:backups:disablePeriodic": {
       if (

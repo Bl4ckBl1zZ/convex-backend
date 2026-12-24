@@ -79,11 +79,12 @@ export const mockDeploymentInfo: DeploymentInfo = {
   useIsDeploymentPaused: () => false,
   useProjectEnvironmentVariables: () => ({ configs: [] }),
   CloudImport: (source) => (
-    <div>
+    <span>
+      {source.prefix}
       {"sourceCloudBackupId" in source
         ? source.sourceCloudBackupId
         : source.sourceDeploymentName}
-    </div>
+    </span>
   ),
   ErrorBoundary: ({ children }: { children: React.ReactNode }) => (
     <>{children}</>
@@ -123,6 +124,7 @@ export const mockDeploymentInfo: DeploymentInfo = {
   connectionStateCheckIntervalMs: 2500,
   environmentVariableSecretsEnabled: true,
   fastClearTableEnabled: false,
+  activeSubscriptionsEnabled: true,
   openFeedbackForm: () => {},
   captureEvent: () => {},
 };

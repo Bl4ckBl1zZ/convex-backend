@@ -36,7 +36,10 @@ use model::{
         EnvVarName,
         EnvVarValue,
     },
-    modules::user_error::FunctionNotFoundError,
+    modules::{
+        module_versions::FullModuleSource,
+        user_error::FunctionNotFoundError,
+    },
 };
 use sync_types::types::SerializedArgs;
 use tokio::{
@@ -196,6 +199,7 @@ use crate::{
         OpProvider,
         SyscallProvider,
         UncatchableDeveloperError,
+        WasmModuleProvider,
     },
     helpers::{
         self,
@@ -338,6 +342,16 @@ impl<RT: Runtime> OpProvider for DatabaseUdfSyscallProvider<RT> {
         let namespace = self.phase.component()?.into();
         let tx = self.phase.tx()?;
         Ok(tx.table_mapping().namespace(namespace))
+    }
+}
+
+impl<RT: Runtime> WasmModuleProvider<RT> for DatabaseUdfSyscallProvider<RT> {
+    async fn lookup_utf8_source(
+        &mut self,
+        path: &str,
+        timeout: &mut Timeout<RT>,
+    ) -> anyhow::Result<Option<Arc<FullModuleSource>>> {
+        self.phase.get_utf8_module(&path.parse()?, timeout).await
     }
 }
 
@@ -620,7 +634,7 @@ pub struct DatabaseUdfArgs {
 
 #[allow(async_fn_in_trait)]
 pub trait DatabaseUdfInnerProvider<RT: Runtime>:
-    SyscallProvider<RT> + ValidateContext + HeapSize + 'static
+    WasmModuleProvider<RT> + ValidateContext + HeapSize + 'static
 {
     type Outcome;
 

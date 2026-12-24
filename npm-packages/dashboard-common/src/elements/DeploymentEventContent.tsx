@@ -125,6 +125,16 @@ export function DeploymentEventContent({
       body = <SnapshotImportContent event={event} />;
       break;
 
+    case "request_snapshot_import":
+    case "confirm_snapshot_import":
+    case "cancel_snapshot_import":
+      body = (
+        <span>
+          Import ID <Variable variableName={event.metadata.id} />
+        </span>
+      );
+      break;
+
     case "update_usage_limit":
       body = UsageLimitUpdateBody({ event });
       break;
@@ -389,16 +399,8 @@ export function ActionText({ event }: { event: DeploymentAuditLogEvent }) {
     case "clear_tables":
       return <span>cleared tables</span>;
 
-    case "snapshot_import": {
-      if (event.metadata.requestor.type === "cloudRestore") {
-        return (
-          <CloudImport
-            sourceCloudBackupId={Number(
-              event.metadata.requestor.sourceCloudBackupId,
-            )}
-          />
-        );
-      }
+    case "snapshot_import":
+    case "request_snapshot_import": {
       if (event.metadata.requestor.type === "restore") {
         const { sourceDeploymentName, sourceRequestedTime } =
           event.metadata.requestor;
@@ -406,6 +408,25 @@ export function ActionText({ event }: { event: DeploymentAuditLogEvent }) {
           <CloudImport
             sourceDeploymentName={sourceDeploymentName}
             sourceRequestedTime={Number(sourceRequestedTime)}
+            prefix={
+              event.action === "request_snapshot_import"
+                ? "requested a backup restore: "
+                : undefined
+            }
+          />
+        );
+      }
+      if (event.action === "request_snapshot_import") {
+        return event.metadata.requestor.type === "snapshotImport"
+          ? "requested a snapshot import"
+          : "requested a backup restore";
+      }
+      if (event.metadata.requestor.type === "cloudRestore") {
+        return (
+          <CloudImport
+            sourceCloudBackupId={Number(
+              event.metadata.requestor.sourceCloudBackupId,
+            )}
           />
         );
       }
@@ -429,6 +450,12 @@ export function ActionText({ event }: { event: DeploymentAuditLogEvent }) {
       }
       return <span>imported a snapshot from a {format} file</span>;
     }
+
+    case "confirm_snapshot_import":
+      return "confirmed a snapshot import";
+
+    case "cancel_snapshot_import":
+      return "canceled a snapshot import";
 
     case "delete_scheduled_jobs_table":
       return (

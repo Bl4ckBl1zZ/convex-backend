@@ -317,11 +317,12 @@ const deploymentInfo: Omit<DeploymentInfo, "deploymentUrl" | "adminKey"> = {
       }),
   },
   CloudImport: (source) => (
-    <div>
+    <span>
+      {source.prefix}
       {"sourceCloudBackupId" in source
         ? source.sourceCloudBackupId
         : source.sourceDeploymentName}
-    </div>
+    </span>
   ),
   TeamMemberLink: SelfHostedAdmin,
   DeployKeyLink: SelfHostedAdmin,
@@ -345,6 +346,7 @@ const deploymentInfo: Omit<DeploymentInfo, "deploymentUrl" | "adminKey"> = {
   connectionStateCheckIntervalMs: 2500,
   environmentVariableSecretsEnabled: false,
   fastClearTableEnabled: false,
+  activeSubscriptionsEnabled: false,
 };
 
 function DeploymentInfoProvider({

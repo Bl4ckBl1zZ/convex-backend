@@ -1374,12 +1374,6 @@ pub static MYSQL_INDEX_SCAN_CONCURRENCY: LazyLock<NonZeroUsize> = LazyLock::new(
     )
 });
 
-/// When nonzero, ZIP exports serve split-eligible V6 pages from the JOIN and
-/// verify this percentage against the split path. Zero serves from the split
-/// path.
-pub static MYSQL_INDEX_SCAN_SHADOW_PERCENT: LazyLock<u8> =
-    LazyLock::new(|| env_config("MYSQL_INDEX_SCAN_SHADOW_PERCENT", 0_u64).min(100) as u8);
-
 /// Minimum V6 index batch size per worker to justify the extra document-fetch
 /// round trip. Smaller batches use the index-to-documents JOIN.
 pub static MYSQL_INDEX_SCAN_MIN_ROWS_PER_WORKER: LazyLock<NonZeroUsize> = LazyLock::new(|| {
@@ -2209,7 +2203,7 @@ pub static EXPORT_MAX_INFLIGHT_PREFETCH_BYTES: LazyLock<usize> = LazyLock::new(|
 
 /// The page size to the table iterator in the export worker.
 pub static EXPORT_WORKER_PAGE_SIZE: LazyLock<usize> =
-    LazyLock::new(|| env_config("EXPORT_WORKER_PAGE_SIZE", 2048));
+    LazyLock::new(|| env_config("EXPORT_WORKER_PAGE_SIZE", 4096));
 
 /// How often to update the client-facing progress message during export.
 pub static EXPORT_PROGRESS_UPDATE_INTERVAL: LazyLock<Duration> =
