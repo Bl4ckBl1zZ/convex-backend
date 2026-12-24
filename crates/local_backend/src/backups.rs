@@ -20,6 +20,7 @@ use chrono::{
 use common::{
     components::ComponentPath,
     document::ParsedDocument,
+    execution_context::RequestMetadata,
     http::{
         extract::{
             Json,
@@ -34,6 +35,7 @@ use common::{
     knobs::CLOUD_BACKUP_DEFAULT_EXPIRATION,
     runtime::Runtime,
     types::{
+        is_daily_or_weekly_backup_schedule,
         Backup,
         BackupBase,
         BackupScheduleBody,
@@ -501,7 +503,9 @@ pub struct RestoreBackupResponse {
 /// Restore backup
 ///
 /// Creates an import that replaces all tables once confirmed through the import
-/// API. Requires the `deployment:backups:import` permission.
+/// API. Requires `deployment:backups:import` on each deployment involved.
+/// Restoring from another deployment's backup also requires
+/// `deployment:backups:download` on that deployment.
 #[utoipa::path(
     post,
     path = "/backups/restore",
@@ -523,6 +527,7 @@ pub struct RestoreBackupResponse {
 pub async fn restore_backup(
     MtState(st): MtState<LocalAppState>,
     ExtractIdentity(identity): ExtractIdentity,
+    ExtractRequestMetadata(request_metadata): ExtractRequestMetadata,
     Json(RestoreBackupRequest {
         backup_id,
         source_deployment_name,
@@ -537,7 +542,7 @@ pub async fn restore_backup(
         .into());
     }
     Ok(Json(
-        restore_local_backup(&st.application, identity, &backup_id).await?,
+        restore_local_backup(&st.application, identity, request_metadata, &backup_id).await?,
     ))
 }
 
@@ -562,6 +567,7 @@ pub fn require_deployment_backup(export: &Export) -> anyhow::Result<()> {
 pub async fn restore_local_backup(
     app: &Application<ProdRuntime>,
     identity: Identity,
+    request_metadata: RequestMetadata,
     backup_id: &str,
 ) -> anyhow::Result<RestoreBackupResponse> {
     identity.require_operation(DeploymentOp::ImportBackups)?;
@@ -616,6 +622,7 @@ pub async fn restore_local_backup(
     let import_id = start_stored_import(
         app,
         identity,
+        request_metadata,
         ImportFormat::Zip,
         ImportMode::ReplaceAll,
         ComponentPath::root(),
@@ -754,6 +761,15 @@ pub async fn set_backup_schedule(
     let mut model = BackupScheduleModel::new(&mut tx);
     let existing_document = model.get().await?;
     let existing = existing_document.as_deref().map(|document| &**document);
+    if !existing.is_some_and(|schedule| schedule.cronspec == cronspec)
+        && !is_daily_or_weekly_backup_schedule(&cronspec)
+    {
+        return Err(anyhow::anyhow!(ErrorMetadata::bad_request(
+            "InvalidCronspec",
+            "Backup schedules must run daily or weekly",
+        ))
+        .into());
+    }
     let now = app.runtime().generate_timestamp()?;
     let mut schedule = BackupSchedule {
         cronspec,

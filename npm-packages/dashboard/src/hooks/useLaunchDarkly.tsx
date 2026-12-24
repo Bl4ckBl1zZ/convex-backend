@@ -21,11 +21,11 @@ export const flagDefaults: {
   agentsPage: boolean;
   fastClearTable: boolean;
   usageFunctionBreakdownInMetrics: boolean;
-  usageHideFunctionBreakdown: boolean;
   usageDailySpendChart: boolean;
   usageCsvExport: boolean;
   enableIntegrationLinks: { enabled_integrations: string[] };
   validateCustomDomains: boolean;
+  activeSubscriptions: boolean;
 } = {
   commandPaletteDeleteProjects: false,
   deploymentBackupSchedule: false,
@@ -44,11 +44,11 @@ export const flagDefaults: {
   agentsPage: false,
   fastClearTable: false,
   usageFunctionBreakdownInMetrics: false,
-  usageHideFunctionBreakdown: false,
   usageDailySpendChart: false,
   usageCsvExport: false,
   enableIntegrationLinks: { enabled_integrations: [] },
   validateCustomDomains: false,
+  activeSubscriptions: false,
 };
 
 // useLaunchDarkly is a thin wrapper on LaunchDarkly's react sdk which adds manual to flag keys.

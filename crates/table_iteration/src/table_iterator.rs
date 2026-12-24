@@ -41,7 +41,6 @@ use common::{
         RepeatablePersistence,
         RetentionValidator,
         TimestampRange,
-        INDEX_SCAN_SHADOW_PERCENT,
     },
     query::{
         CursorPosition,
@@ -140,7 +139,6 @@ impl<RT: Runtime> TableIterator<RT> {
                 persistence,
                 retention_validator,
                 page_size: AdaptivePageSize::new(page_size),
-                index_scan_shadow_percent: 0,
                 snapshot_ts,
             },
         }
@@ -148,11 +146,6 @@ impl<RT: Runtime> TableIterator<RT> {
 
     pub fn with_page_size(mut self, page_size: usize) -> Self {
         self.inner.page_size = AdaptivePageSize::new(page_size);
-        self
-    }
-
-    pub fn with_index_scan_shadow(mut self, percent: u8) -> Self {
-        self.inner.index_scan_shadow_percent = percent;
         self
     }
 
@@ -273,6 +266,7 @@ impl<RT: Runtime> TableIterator<RT> {
             indexed_fields,
             cursor,
         );
+        let stream = stream.try_filter_map(|entry| std::future::ready(Ok(entry)));
         pin_mut!(stream);
         while let Some(rev) = stream.try_next().await? {
             yield rev;
@@ -424,7 +418,6 @@ impl<RT: Runtime> LatestTableIterator<RT> {
                 &self.persistence,
                 &self.retention_validator,
                 &mut self.page_size,
-                0,
                 self.min_ts,
                 Some(&self.latest_ts_source),
                 by_id,
@@ -452,7 +445,6 @@ struct TableIteratorInner<RT: Runtime> {
     persistence: Arc<dyn PersistenceReader>,
     retention_validator: Arc<dyn RetentionValidator>,
     page_size: AdaptivePageSize,
-    index_scan_shadow_percent: u8,
     snapshot_ts: RepeatableTimestamp,
 }
 pub struct MultiTableIterator<RT: Runtime> {
@@ -541,6 +533,7 @@ impl<RT: Runtime> MultiTableIterator<RT> {
             indexed_fields,
             cursor,
         );
+        let stream = stream.try_filter_map(|entry| std::future::ready(Ok(entry)));
         pin_mut!(stream);
         while let Some((_, key, rev)) = stream.try_next().await? {
             yield (key, rev);
@@ -572,8 +565,10 @@ impl<RT: Runtime> MultiTableIterator<RT> {
     /// additionally remembers this metadata for every table that the caller is
     /// interested in. This allows each subsequent table iteration to continue
     /// where the previous walk left off.
-    #[try_stream(ok = SnapshotIndexEntry, error = anyhow::Error)]
-    async fn stream_documents_in_table_by_index_ordered_with_source(
+    ///
+    /// Yields `None` between pages, before fetching the next page.
+    #[try_stream(ok = Option<SnapshotIndexEntry>, error = anyhow::Error)]
+    pub async fn stream_documents_in_table_by_index_ordered_with_source(
         &mut self,
         tablet_id: TabletId,
         index_id: IndexRef,
@@ -735,7 +730,7 @@ impl<RT: Runtime> MultiTableIterator<RT> {
                 // Make sure we yield to not starve other tokio tasks.
                 tokio::task::consume_budget().await;
 
-                yield (source, key, rev);
+                yield Some((source, key, rev));
             }
             if let Some(error) = terminal_error {
                 Err(error)?;
@@ -745,6 +740,7 @@ impl<RT: Runtime> MultiTableIterator<RT> {
                 anyhow::ensure!(skipped_keys.is_empty());
                 break;
             }
+            yield None;
         }
     }
 }
@@ -834,7 +830,6 @@ impl<RT: Runtime> TableIteratorInner<RT> {
             &self.persistence,
             &self.retention_validator,
             &mut self.page_size,
-            self.index_scan_shadow_percent,
             self.snapshot_ts,
             None,
             index_id,
@@ -1086,7 +1081,6 @@ async fn fetch_page<RT: Runtime>(
     persistence: &Arc<dyn PersistenceReader>,
     retention_validator: &Arc<dyn RetentionValidator>,
     page_size: &mut AdaptivePageSize,
-    index_scan_shadow_percent: u8,
     min_ts: RepeatableTimestamp,
     latest_ts_source: Option<&LatestTsSource>,
     index_id: IndexRef,
@@ -1119,9 +1113,7 @@ async fn fetch_page<RT: Runtime>(
             RepeatablePersistence::new(persistence.clone(), ts, retention_validator.clone());
         let reader = repeatable_persistence.read_snapshot(ts)?;
         let stream = attribute_index_scan(
-            INDEX_SCAN_SHADOW_PERCENT.sync_scope(index_scan_shadow_percent, || {
-                reader.index_scan(index_id, tablet_id, &cursor.interval(), Order::Asc, size)
-            }),
+            reader.index_scan(index_id, tablet_id, &cursor.interval(), Order::Asc, size),
             IndexScanCaller::TableIterator,
             IndexScanKind::Unknown,
             None,
